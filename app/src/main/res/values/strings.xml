@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">CBE Money Tracker</string>
+    <string name="nav_dashboard">Dashboard</string>
+    <string name="nav_transactions">Ledger</string>
+    <string name="nav_rentals">Rentals</string>
+    <string name="nav_analytics">Analytics</string>
+    <string name="nav_more">More</string>
+    <string name="channel_expense_reason_name">CBE Expense Confirmations</string>
+    <string name="channel_expense_reason_desc">Instant notifications to categorize and remember reasons for outgoing CBE transfers.</string>
+    <string name="channel_rent_alerts_name">Rental Reminders</string>
+    <string name="channel_rent_alerts_desc">Monthly notifications for unpaid or overdue tenant rent.</string>
+</resources>

@@ -1,0 +1,1092 @@
+package com.example.data.repository
+
+import com.example.calendar.EthiopianCalendar
+import com.example.data.db.AppDatabase
+import com.example.data.db.CalendarSystem
+import com.example.data.db.DefaultFinanceCatalog
+import com.example.data.db.ExpenseCategoryEntity
+import com.example.data.db.ExpenseSubcategoryEntity
+import com.example.data.db.IncomeCategoryEntity
+import com.example.data.db.ReasonHistoryEntity
+import com.example.data.db.RecipientEntity
+import com.example.data.db.RentalPaymentEntity
+import com.example.data.db.RentalStatus
+import com.example.data.db.ReportRecordEntity
+import com.example.data.db.SenderEntity
+import com.example.data.db.TenantEntity
+import com.example.data.db.TransactionEntity
+import com.example.data.db.TransactionSource
+import com.example.data.db.TransactionStatus
+import com.example.data.db.TransactionSubtype
+import com.example.data.db.TransactionType
+import com.example.data.db.UserPreferenceEntity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.ln
+
+data class SuggestedReason(
+    val historyId: Long,
+    val categoryId: Long,
+    val categoryName: String,
+    val subcategoryId: Long?,
+    val subcategoryName: String,
+    val reasonText: String,
+    val usageCount: Int,
+    val lastUsedAt: Long,
+    val score: Double
+)
+
+sealed class SaveTransactionResult {
+    data class Inserted(val transaction: TransactionEntity) : SaveTransactionResult()
+    data class Duplicate(val existingId: Long, val reason: String) : SaveTransactionResult()
+    data class IgnoredFailed(val message: String) : SaveTransactionResult()
+}
+
+data class BackupRestoreSummary(
+    val transactionsRestored: Int,
+    val tenantsRestored: Int,
+    val rentalPaymentsRestored: Int,
+    val reasonHistoriesRestored: Int,
+    val categoriesRestored: Int
+)
+
+class FinanceRepository(private val db: AppDatabase) {
+
+    val transactions: Flow<List<TransactionEntity>> = db.transactionDao().observeAll()
+    val pendingExpenses: Flow<List<TransactionEntity>> = db.transactionDao().observePendingExpenses()
+    val incomeCategories: Flow<List<IncomeCategoryEntity>> = db.incomeCategoryDao().observeAll()
+    val expenseCategories: Flow<List<ExpenseCategoryEntity>> = db.expenseCategoryDao().observeAll()
+    val expenseSubcategories: Flow<List<ExpenseSubcategoryEntity>> = db.expenseSubcategoryDao().observeAll()
+    val recipients: Flow<List<RecipientEntity>> = db.recipientDao().observeAll()
+    val senders: Flow<List<SenderEntity>> = db.senderDao().observeAll()
+    val reasonHistory: Flow<List<ReasonHistoryEntity>> = db.reasonHistoryDao().observeAll()
+    val tenants: Flow<List<TenantEntity>> = db.tenantDao().observeAll()
+    val rentalPayments: Flow<List<RentalPaymentEntity>> = db.rentalPaymentDao().observeAll()
+    val reports: Flow<List<ReportRecordEntity>> = db.reportRecordDao().observeAll()
+    val preferences: Flow<UserPreferenceEntity> = db.userPreferenceDao().observe().map {
+        it ?: UserPreferenceEntity()
+    }
+
+    suspend fun ensureDefaultsSeeded() = withContext(Dispatchers.IO) {
+        if (db.userPreferenceDao().getOnce() == null) {
+            db.userPreferenceDao().save(UserPreferenceEntity())
+        }
+        val existingIncome = db.incomeCategoryDao().getAllOnce()
+        if (existingIncome.isEmpty()) {
+            DefaultFinanceCatalog.DEFAULT_INCOME_CATEGORIES.forEachIndexed { idx, name ->
+                db.incomeCategoryDao().insert(IncomeCategoryEntity(name = name, isDefault = true, sortOrder = idx))
+            }
+        }
+        val existingExpense = db.expenseCategoryDao().getAllOnce()
+        if (existingExpense.isEmpty()) {
+            DefaultFinanceCatalog.DEFAULT_EXPENSE_CATEGORIES.forEachIndexed { idx, name ->
+                db.expenseCategoryDao().insert(ExpenseCategoryEntity(name = name, isDefault = true, sortOrder = idx))
+            }
+        }
+        val miscCat = db.expenseCategoryDao().findByName(DefaultFinanceCatalog.MISC_EXPENSE_CATEGORY)
+        if (miscCat != null) {
+            val existingSubs = db.expenseSubcategoryDao().getAllOnce().filter { it.categoryId == miscCat.id }
+            if (existingSubs.isEmpty()) {
+                DefaultFinanceCatalog.DEFAULT_MISC_SUBCATEGORIES.forEach { subName ->
+                    db.expenseSubcategoryDao().insert(
+                        ExpenseSubcategoryEntity(categoryId = miscCat.id, name = subName, isDefault = true)
+                    )
+                }
+            }
+        }
+    }
+
+    suspend fun getPreferencesOnce(): UserPreferenceEntity = withContext(Dispatchers.IO) {
+        db.userPreferenceDao().getOnce() ?: UserPreferenceEntity()
+    }
+
+    suspend fun updatePreferences(transform: (UserPreferenceEntity) -> UserPreferenceEntity) =
+        withContext(Dispatchers.IO) {
+            val current = db.userPreferenceDao().getOnce() ?: UserPreferenceEntity()
+            db.userPreferenceDao().save(transform(current))
+        }
+
+    // ---- Transactions & Duplicate Protection ----
+
+    suspend fun recordTransaction(
+        type: String,
+        amount: Double,
+        counterpartyName: String,
+        timestampMillis: Long,
+        referenceNumber: String = "",
+        accountBalanceAfter: Double? = null,
+        categoryId: Long? = null,
+        subcategoryId: Long? = null,
+        reasonText: String = "",
+        notes: String = "",
+        source: String = TransactionSource.MANUAL,
+        smsSender: String = "",
+        smsHash: String = "",
+        status: String = TransactionStatus.CONFIRMED,
+        explicitEthYear: Int? = null,
+        explicitEthMonth: Int? = null,
+        explicitEthDay: Int? = null,
+        isRentalRelated: Boolean = false,
+        updateReasonMemory: Boolean = true,
+        baseAmount: Double = amount,
+        totalAmount: Double = amount,
+        serviceCharge: Double = 0.0,
+        vatAmount: Double = 0.0,
+        disasterRecoveryCharge: Double = 0.0,
+        sourceAccount: String = "",
+        destinationAccount: String = "",
+        bankName: String = "CBE",
+        debugSmsRedacted: String = "",
+        transactionSubtype: String = TransactionSubtype.TRANSFER
+    ): SaveTransactionResult = withContext(Dispatchers.IO) {
+        if (status == TransactionStatus.FAILED) {
+            return@withContext SaveTransactionResult.IgnoredFailed("Failed transactions are never registered as completed.")
+        }
+        val effectiveAmount = if (type == TransactionType.EXPENSE && totalAmount > 0.0) totalAmount else amount
+        if (effectiveAmount <= 0.0) {
+            return@withContext SaveTransactionResult.IgnoredFailed("Amount must be positive.")
+        }
+
+        val cleanRef = referenceNumber.trim()
+        val rawCounterparty = counterpartyName.trim()
+        // Never invent a recipient or sender name for CBE SMS / DEBIT transactions
+        val cleanCounterparty = if (rawCounterparty.isNotEmpty()) {
+            rawCounterparty
+        } else if (transactionSubtype == TransactionSubtype.DEBIT || source == TransactionSource.CBE_SMS) {
+            ""
+        } else {
+            if (type == TransactionType.INCOME) "Unknown Sender" else "Unknown Recipient"
+        }
+        val normalizedKey = normalizeKey(cleanCounterparty)
+
+        // Duplicate Check 1: Reference number
+        if (cleanRef.isNotEmpty()) {
+            val existingByRef = db.transactionDao().findByReference(cleanRef)
+            if (existingByRef != null) {
+                return@withContext SaveTransactionResult.Duplicate(
+                    existingByRef.id,
+                    "Duplicate reference number: $cleanRef"
+                )
+            }
+        }
+
+        // Duplicate Check 2: SMS content SHA-256 hash
+        if (smsHash.isNotEmpty()) {
+            val existingByHash = db.transactionDao().findBySmsHash(smsHash)
+            if (existingByHash != null) {
+                return@withContext SaveTransactionResult.Duplicate(
+                    existingByHash.id,
+                    "Duplicate SMS message detected."
+                )
+            }
+        }
+
+        // Duplicate Check 3: Near-duplicate window for SMS/Import
+        if (source == TransactionSource.CBE_SMS || source == TransactionSource.EXCEL_IMPORT) {
+            val window = if (source == TransactionSource.EXCEL_IMPORT) 86_400_000L else 120_000L
+            val nearDup = db.transactionDao().findNearDuplicate(
+                type = type,
+                amount = effectiveAmount,
+                counterpartyKey = normalizedKey,
+                timestampMillis = timestampMillis,
+                windowMillis = window
+            )
+            if (nearDup != null && (cleanRef.isEmpty() || nearDup.referenceNumber == cleanRef)) {
+                return@withContext SaveTransactionResult.Duplicate(
+                    nearDup.id,
+                    "Duplicate transaction for $cleanCounterparty ($effectiveAmount ETB)"
+                )
+            }
+        }
+
+        val ethDate = if (explicitEthYear != null && explicitEthMonth != null && explicitEthDay != null &&
+            explicitEthYear > 0 && explicitEthMonth in 1..13 && explicitEthDay in 1..30
+        ) {
+            Triple(explicitEthYear, explicitEthMonth, explicitEthDay)
+        } else {
+            val computed = EthiopianCalendar.fromEpochMillis(timestampMillis)
+            Triple(computed.year, computed.month, computed.day)
+        }
+
+        val dateFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        val timeFmt = SimpleDateFormat("HH:mm", Locale.US)
+        val dt = Date(timestampMillis)
+
+        // Resolve category & subcategory snapshots
+        var resolvedCategoryId = categoryId
+        var resolvedCategoryName = ""
+        var resolvedSubcategoryName = ""
+
+        if (type == TransactionType.EXPENSE && resolvedCategoryId != null) {
+            val cat = db.expenseCategoryDao().getById(resolvedCategoryId)
+            if (cat != null) {
+                resolvedCategoryName = DefaultFinanceCatalog.normalizeExpenseCategoryName(cat.name)
+            }
+            if (subcategoryId != null) {
+                resolvedSubcategoryName = db.expenseSubcategoryDao().getById(subcategoryId)?.name ?: ""
+            }
+        } else if (type == TransactionType.INCOME) {
+            if (resolvedCategoryId == null && isRentalRelated) {
+                resolvedCategoryId = db.incomeCategoryDao().findByName(DefaultFinanceCatalog.RENTAL_INCOME_CATEGORY)?.id
+            }
+            if (resolvedCategoryId != null) {
+                resolvedCategoryName = db.incomeCategoryDao().getById(resolvedCategoryId)?.name ?: ""
+            }
+        }
+
+        val entity = TransactionEntity(
+            referenceNumber = cleanRef,
+            type = type,
+            transactionSubtype = transactionSubtype,
+            amount = effectiveAmount,
+            baseAmount = baseAmount,
+            totalAmount = effectiveAmount,
+            serviceCharge = serviceCharge,
+            vatAmount = vatAmount,
+            disasterRecoveryCharge = disasterRecoveryCharge,
+            sourceAccount = sourceAccount.trim(),
+            destinationAccount = destinationAccount.trim(),
+            bankName = bankName.trim().ifEmpty { "CBE" },
+            counterpartyName = cleanCounterparty,
+            counterpartyKey = normalizedKey,
+            timestampEpochMillis = timestampMillis,
+            dateString = dateFmt.format(dt),
+            timeString = timeFmt.format(dt),
+            ethiopianYear = ethDate.first,
+            ethiopianMonth = ethDate.second,
+            ethiopianDay = ethDate.third,
+            accountBalanceAfter = accountBalanceAfter,
+            categoryId = resolvedCategoryId,
+            categoryNameSnapshot = resolvedCategoryName,
+            subcategoryId = subcategoryId,
+            subcategoryNameSnapshot = resolvedSubcategoryName,
+            reasonText = reasonText.trim(),
+            notes = notes.trim(),
+            source = source,
+            smsSender = smsSender,
+            smsHash = smsHash,
+            debugSmsRedacted = debugSmsRedacted,
+            status = status,
+            isRentalRelated = isRentalRelated || resolvedCategoryName == DefaultFinanceCatalog.RENTAL_INCOME_CATEGORY
+        )
+
+        val insertedId = db.transactionDao().insert(entity)
+        val saved = entity.copy(id = insertedId)
+
+        // Update counterparty directory
+        if (type == TransactionType.EXPENSE) {
+            upsertRecipientStats(cleanCounterparty, amount, timestampMillis)
+            if (updateReasonMemory && status == TransactionStatus.CONFIRMED && resolvedCategoryId != null) {
+                recordReasonMemory(
+                    recipientDisplayName = cleanCounterparty,
+                    categoryId = resolvedCategoryId,
+                    categoryName = resolvedCategoryName,
+                    subcategoryId = subcategoryId,
+                    subcategoryName = resolvedSubcategoryName,
+                    reasonText = reasonText.trim().ifEmpty {
+                        resolvedSubcategoryName.ifEmpty { resolvedCategoryName }
+                    }
+                )
+            }
+        } else {
+            upsertSenderStats(cleanCounterparty, amount, timestampMillis, resolvedCategoryId)
+        }
+
+        SaveTransactionResult.Inserted(saved)
+    }
+
+    suspend fun confirmExpenseReason(
+        transactionId: Long,
+        categoryId: Long,
+        subcategoryId: Long?,
+        reasonText: String,
+        notes: String? = null,
+        manualRecipient: String? = null
+    ): TransactionEntity? = withContext(Dispatchers.IO) {
+        val existing = db.transactionDao().getById(transactionId) ?: return@withContext null
+        val category = db.expenseCategoryDao().getById(categoryId) ?: return@withContext null
+        val sub = subcategoryId?.let { db.expenseSubcategoryDao().getById(it) }
+        val cleanReason = reasonText.trim().ifEmpty { sub?.name ?: category.name }
+        val updatedCounterparty = when {
+            manualRecipient != null && manualRecipient.trim().isNotEmpty() -> manualRecipient.trim()
+            else -> existing.counterpartyName
+        }
+
+        val updated = existing.copy(
+            counterpartyName = updatedCounterparty,
+            counterpartyKey = normalizeKey(updatedCounterparty),
+            categoryId = category.id,
+            categoryNameSnapshot = DefaultFinanceCatalog.normalizeExpenseCategoryName(category.name),
+            subcategoryId = sub?.id,
+            subcategoryNameSnapshot = sub?.name ?: "",
+            reasonText = cleanReason,
+            notes = notes ?: existing.notes,
+            status = TransactionStatus.CONFIRMED
+        )
+        db.transactionDao().update(updated)
+
+        if (updatedCounterparty.isNotBlank() && updatedCounterparty != existing.counterpartyName) {
+            recomputeCounterpartyTotals()
+        }
+
+        val memoryRecipientKey = updated.counterpartyName.ifBlank { updated.displayCounterpartyName }
+        recordReasonMemory(
+            recipientDisplayName = memoryRecipientKey,
+            categoryId = category.id,
+            categoryName = updated.categoryNameSnapshot,
+            subcategoryId = sub?.id,
+            subcategoryName = sub?.name ?: "",
+            reasonText = cleanReason
+        )
+        updated
+    }
+
+    suspend fun updateTransaction(entity: TransactionEntity) = withContext(Dispatchers.IO) {
+        val existing = db.transactionDao().getById(entity.id)
+        val normalized = entity.copy(
+            counterpartyKey = normalizeKey(entity.counterpartyName),
+            categoryNameSnapshot = if (entity.type == TransactionType.EXPENSE && entity.categoryNameSnapshot.isNotEmpty()) {
+                DefaultFinanceCatalog.normalizeExpenseCategoryName(entity.categoryNameSnapshot)
+            } else {
+                entity.categoryNameSnapshot
+            }
+        )
+        db.transactionDao().update(normalized)
+        if (normalized.type == TransactionType.EXPENSE &&
+            normalized.status == TransactionStatus.CONFIRMED &&
+            normalized.categoryId != null
+        ) {
+            recordReasonMemory(
+                recipientDisplayName = normalized.counterpartyName,
+                categoryId = normalized.categoryId,
+                categoryName = normalized.categoryNameSnapshot,
+                subcategoryId = normalized.subcategoryId,
+                subcategoryName = normalized.subcategoryNameSnapshot,
+                reasonText = normalized.reasonText.ifEmpty {
+                    normalized.subcategoryNameSnapshot.ifEmpty { normalized.categoryNameSnapshot }
+                }
+            )
+        }
+        if (existing != null) {
+            recomputeCounterpartyTotals()
+        }
+    }
+
+    suspend fun deleteTransaction(id: Long) = withContext(Dispatchers.IO) {
+        db.transactionDao().deleteById(id)
+        recomputeCounterpartyTotals()
+    }
+
+    suspend fun getTransactionById(id: Long): TransactionEntity? = withContext(Dispatchers.IO) {
+        db.transactionDao().getById(id)
+    }
+
+    // ---- Smart Reason Memory ----
+
+    /**
+     * Ranks previously confirmed reasons for a recipient by combining frequency and recency.
+     * Supports multiple distinct reasons per recipient.
+     */
+    suspend fun getSuggestedReasonsForRecipient(recipientName: String): List<SuggestedReason> =
+        withContext(Dispatchers.IO) {
+            val key = normalizeKey(recipientName)
+            if (key.isEmpty()) return@withContext emptyList()
+            val records = db.reasonHistoryDao().getForRecipient(key)
+            val now = System.currentTimeMillis()
+            records.map { item ->
+                val ageDays = ((now - item.lastUsedAt).coerceAtLeast(0L)) / 86_400_000.0
+                val recencyBonus = 1.0 / (1.0 + ageDays / 14.0)
+                val frequencyScore = ln(item.usageCount.toDouble() + 1.0) * 1.6
+                SuggestedReason(
+                    historyId = item.id,
+                    categoryId = item.categoryId,
+                    categoryName = item.categoryName,
+                    subcategoryId = item.subcategoryId,
+                    subcategoryName = item.subcategoryName,
+                    reasonText = item.reasonText,
+                    usageCount = item.usageCount,
+                    lastUsedAt = item.lastUsedAt,
+                    score = frequencyScore + recencyBonus * 2.0
+                )
+            }.sortedByDescending { it.score }
+        }
+
+    suspend fun recordReasonMemory(
+        recipientDisplayName: String,
+        categoryId: Long,
+        categoryName: String,
+        subcategoryId: Long?,
+        subcategoryName: String,
+        reasonText: String
+    ) = withContext(Dispatchers.IO) {
+        val key = normalizeKey(recipientDisplayName)
+        if (key.isEmpty()) return@withContext
+        val normalizedCatName = DefaultFinanceCatalog.normalizeExpenseCategoryName(categoryName)
+        val cleanReason = reasonText.trim().ifEmpty { subcategoryName.ifEmpty { normalizedCatName } }
+        val existing = db.reasonHistoryDao().findExact(key, categoryId, subcategoryId, cleanReason)
+        if (existing != null) {
+            db.reasonHistoryDao().update(
+                existing.copy(
+                    recipientDisplayName = recipientDisplayName.trim(),
+                    categoryName = normalizedCatName,
+                    subcategoryName = subcategoryName,
+                    usageCount = existing.usageCount + 1,
+                    lastUsedAt = System.currentTimeMillis()
+                )
+            )
+        } else {
+            db.reasonHistoryDao().upsert(
+                ReasonHistoryEntity(
+                    recipientKey = key,
+                    recipientDisplayName = recipientDisplayName.trim(),
+                    categoryId = categoryId,
+                    categoryName = normalizedCatName,
+                    subcategoryId = subcategoryId,
+                    subcategoryName = subcategoryName,
+                    reasonText = cleanReason,
+                    usageCount = 1,
+                    lastUsedAt = System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    suspend fun updateReasonHistory(entity: ReasonHistoryEntity) = withContext(Dispatchers.IO) {
+        db.reasonHistoryDao().update(entity)
+    }
+
+    suspend fun deleteReasonHistory(id: Long) = withContext(Dispatchers.IO) {
+        db.reasonHistoryDao().deleteById(id)
+    }
+
+    // ---- Categories & Subcategories ----
+
+    suspend fun addExpenseCategory(name: String): Long? = withContext(Dispatchers.IO) {
+        val normalized = DefaultFinanceCatalog.normalizeExpenseCategoryName(name)
+        if (normalized.isBlank()) return@withContext null
+        val existing = db.expenseCategoryDao().findByName(normalized)
+        if (existing != null) return@withContext existing.id
+        val nextOrder = db.expenseCategoryDao().getAllOnce().size
+        db.expenseCategoryDao().insert(ExpenseCategoryEntity(name = normalized, isDefault = false, sortOrder = nextOrder))
+    }
+
+    suspend fun updateExpenseCategory(entity: ExpenseCategoryEntity, newName: String): Boolean =
+        withContext(Dispatchers.IO) {
+            val normalized = DefaultFinanceCatalog.normalizeExpenseCategoryName(newName)
+            if (normalized.isBlank() || DefaultFinanceCatalog.isLegacyMergedFoodCategory(newName)) return@withContext false
+            db.expenseCategoryDao().update(entity.copy(name = normalized))
+            true
+        }
+
+    suspend fun deleteExpenseCategory(entity: ExpenseCategoryEntity) = withContext(Dispatchers.IO) {
+        db.expenseCategoryDao().delete(entity)
+    }
+
+    suspend fun addExpenseSubcategory(categoryId: Long, name: String): Long? = withContext(Dispatchers.IO) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return@withContext null
+        val existing = db.expenseSubcategoryDao().findByName(categoryId, trimmed)
+        if (existing != null) return@withContext existing.id
+        db.expenseSubcategoryDao().insert(ExpenseSubcategoryEntity(categoryId = categoryId, name = trimmed, isDefault = false))
+    }
+
+    suspend fun updateExpenseSubcategory(entity: ExpenseSubcategoryEntity, newName: String) =
+        withContext(Dispatchers.IO) {
+            val trimmed = newName.trim()
+            if (trimmed.isNotEmpty()) {
+                db.expenseSubcategoryDao().update(entity.copy(name = trimmed))
+            }
+        }
+
+    suspend fun deleteExpenseSubcategory(entity: ExpenseSubcategoryEntity) = withContext(Dispatchers.IO) {
+        db.expenseSubcategoryDao().delete(entity)
+    }
+
+    suspend fun addIncomeCategory(name: String): Long? = withContext(Dispatchers.IO) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return@withContext null
+        val existing = db.incomeCategoryDao().findByName(trimmed)
+        if (existing != null) return@withContext existing.id
+        val nextOrder = db.incomeCategoryDao().getAllOnce().size
+        db.incomeCategoryDao().insert(IncomeCategoryEntity(name = trimmed, isDefault = false, sortOrder = nextOrder))
+    }
+
+    suspend fun updateIncomeCategory(entity: IncomeCategoryEntity, newName: String) = withContext(Dispatchers.IO) {
+        val trimmed = newName.trim()
+        if (trimmed.isNotEmpty()) {
+            db.incomeCategoryDao().update(entity.copy(name = trimmed))
+        }
+    }
+
+    suspend fun deleteIncomeCategory(entity: IncomeCategoryEntity) = withContext(Dispatchers.IO) {
+        db.incomeCategoryDao().delete(entity)
+    }
+
+    suspend fun getAllExpenseCategoriesOnce(): List<ExpenseCategoryEntity> =
+        withContext(Dispatchers.IO) { db.expenseCategoryDao().getAllOnce() }
+
+    suspend fun getAllExpenseSubcategoriesOnce(): List<ExpenseSubcategoryEntity> =
+        withContext(Dispatchers.IO) { db.expenseSubcategoryDao().getAllOnce() }
+
+    suspend fun getAllIncomeCategoriesOnce(): List<IncomeCategoryEntity> =
+        withContext(Dispatchers.IO) { db.incomeCategoryDao().getAllOnce() }
+
+    // ---- Counterparties ----
+
+    private suspend fun upsertRecipientStats(name: String, amount: Double, timestampMillis: Long) {
+        val key = normalizeKey(name)
+        if (key.isEmpty()) return
+        val existing = db.recipientDao().findByKey(key)
+        if (existing != null) {
+            db.recipientDao().update(
+                existing.copy(
+                    displayName = name.trim(),
+                    totalSent = existing.totalSent + amount,
+                    transactionCount = existing.transactionCount + 1,
+                    lastTransactionAt = maxOf(existing.lastTransactionAt, timestampMillis)
+                )
+            )
+        } else {
+            db.recipientDao().upsert(
+                RecipientEntity(
+                    normalizedName = key,
+                    displayName = name.trim(),
+                    totalSent = amount,
+                    transactionCount = 1,
+                    lastTransactionAt = timestampMillis
+                )
+            )
+        }
+    }
+
+    private suspend fun upsertSenderStats(name: String, amount: Double, timestampMillis: Long, categoryId: Long?) {
+        val key = normalizeKey(name)
+        if (key.isEmpty()) return
+        val existing = db.senderDao().findByKey(key)
+        if (existing != null) {
+            db.senderDao().update(
+                existing.copy(
+                    displayName = name.trim(),
+                    totalReceived = existing.totalReceived + amount,
+                    transactionCount = existing.transactionCount + 1,
+                    lastTransactionAt = maxOf(existing.lastTransactionAt, timestampMillis),
+                    preferredIncomeCategoryId = categoryId ?: existing.preferredIncomeCategoryId
+                )
+            )
+        } else {
+            db.senderDao().upsert(
+                SenderEntity(
+                    normalizedName = key,
+                    displayName = name.trim(),
+                    totalReceived = amount,
+                    transactionCount = 1,
+                    lastTransactionAt = timestampMillis,
+                    preferredIncomeCategoryId = categoryId
+                )
+            )
+        }
+    }
+
+    suspend fun updateRecipient(entity: RecipientEntity) = withContext(Dispatchers.IO) {
+        db.recipientDao().update(entity)
+    }
+
+    suspend fun updateSender(entity: SenderEntity) = withContext(Dispatchers.IO) {
+        db.senderDao().update(entity)
+    }
+
+    private suspend fun recomputeCounterpartyTotals() {
+        val allTx = db.transactionDao().getAllOnce().filter { it.status != TransactionStatus.FAILED }
+        val existingRecipients = db.recipientDao().getAllOnce().associateBy { it.normalizedName }
+        val existingSenders = db.senderDao().getAllOnce().associateBy { it.normalizedName }
+
+        val expGroups = allTx.filter { it.type == TransactionType.EXPENSE && it.counterpartyKey.isNotBlank() }
+            .groupBy { it.counterpartyKey }
+        expGroups.forEach { (key, list) ->
+            val old = existingRecipients[key]
+            val latest = list.maxByOrNull { it.timestampEpochMillis }
+            db.recipientDao().upsert(
+                RecipientEntity(
+                    id = old?.id ?: 0L,
+                    normalizedName = key,
+                    displayName = latest?.counterpartyName ?: old?.displayName ?: key,
+                    phoneNumber = old?.phoneNumber ?: "",
+                    totalSent = list.sumOf { it.amount },
+                    transactionCount = list.size,
+                    lastTransactionAt = latest?.timestampEpochMillis ?: 0L,
+                    notes = old?.notes ?: ""
+                )
+            )
+        }
+
+        val incGroups = allTx.filter { it.type == TransactionType.INCOME && it.counterpartyKey.isNotBlank() }
+            .groupBy { it.counterpartyKey }
+        incGroups.forEach { (key, list) ->
+            val old = existingSenders[key]
+            val latest = list.maxByOrNull { it.timestampEpochMillis }
+            db.senderDao().upsert(
+                SenderEntity(
+                    id = old?.id ?: 0L,
+                    normalizedName = key,
+                    displayName = latest?.counterpartyName ?: old?.displayName ?: key,
+                    phoneNumber = old?.phoneNumber ?: "",
+                    totalReceived = list.sumOf { it.amount },
+                    transactionCount = list.size,
+                    lastTransactionAt = latest?.timestampEpochMillis ?: 0L,
+                    preferredIncomeCategoryId = old?.preferredIncomeCategoryId,
+                    notes = old?.notes ?: ""
+                )
+            )
+        }
+    }
+
+    // ---- Rental Management ----
+
+    suspend fun upsertTenant(tenant: TenantEntity): Long = withContext(Dispatchers.IO) {
+        if (tenant.id == 0L) {
+            val existing = db.tenantDao().findByName(tenant.name.trim())
+            if (existing != null) {
+                db.tenantDao().update(
+                    existing.copy(
+                        phoneNumber = tenant.phoneNumber.ifBlank { existing.phoneNumber },
+                        unitLabel = tenant.unitLabel.ifBlank { existing.unitLabel },
+                        expectedMonthlyRent = if (tenant.expectedMonthlyRent > 0) tenant.expectedMonthlyRent else existing.expectedMonthlyRent,
+                        isActive = tenant.isActive,
+                        notes = tenant.notes.ifBlank { existing.notes }
+                    )
+                )
+                return@withContext existing.id
+            }
+        }
+        db.tenantDao().insert(tenant.copy(name = tenant.name.trim()))
+    }
+
+    suspend fun deleteTenant(tenant: TenantEntity) = withContext(Dispatchers.IO) {
+        db.tenantDao().delete(tenant)
+    }
+
+    suspend fun recordRentalPayment(
+        tenantId: Long,
+        ethiopianYear: Int,
+        ethiopianMonth: Int,
+        expectedAmount: Double,
+        paidAmount: Double,
+        paymentDateMillis: Long?,
+        notes: String = "",
+        source: String = TransactionSource.MANUAL,
+        alsoRecordIncomeTransaction: Boolean = true
+    ): RentalPaymentEntity = withContext(Dispatchers.IO) {
+        val tenant = db.tenantDao().getById(tenantId)
+        val existing = db.rentalPaymentDao().findForTenantMonth(tenantId, ethiopianYear, ethiopianMonth)
+        val effectiveExpected = if (expectedAmount > 0) expectedAmount else (tenant?.expectedMonthlyRent ?: 0.0)
+        val totalPaid = (existing?.paidAmount ?: 0.0) + paidAmount
+
+        val todayEth = EthiopianCalendar.todayEthiopic()
+        val isPastMonth = ethiopianYear < todayEth.year ||
+            (ethiopianYear == todayEth.year && ethiopianMonth < todayEth.month)
+
+        val status = when {
+            totalPaid >= effectiveExpected && effectiveExpected > 0 -> RentalStatus.PAID
+            totalPaid > 0.0 -> RentalStatus.PARTIAL
+            isPastMonth -> RentalStatus.OVERDUE
+            else -> RentalStatus.UNPAID
+        }
+
+        val payMillis = paymentDateMillis ?: System.currentTimeMillis()
+        val payDateText = EthiopianCalendar.fromEpochMillis(payMillis).formatAmharic()
+
+        var linkedTxId = existing?.transactionId
+        if (alsoRecordIncomeTransaction && paidAmount > 0.0 && tenant != null) {
+            val rentalCatId = db.incomeCategoryDao().findByName(DefaultFinanceCatalog.RENTAL_INCOME_CATEGORY)?.id
+            val saveRes = recordTransaction(
+                type = TransactionType.INCOME,
+                amount = paidAmount,
+                counterpartyName = tenant.name,
+                timestampMillis = payMillis,
+                categoryId = rentalCatId,
+                reasonText = "Rent ${EthiopianCalendar.monthNameAmharic(ethiopianMonth)} $ethiopianYear",
+                notes = notes.ifBlank { "Tenant rent payment (${tenant.unitLabel.ifBlank { "Rental" }})" },
+                source = source,
+                status = TransactionStatus.CONFIRMED,
+                explicitEthYear = ethiopianYear,
+                explicitEthMonth = ethiopianMonth,
+                explicitEthDay = EthiopianCalendar.fromEpochMillis(payMillis).day,
+                isRentalRelated = true
+            )
+            if (saveRes is SaveTransactionResult.Inserted) {
+                linkedTxId = saveRes.transaction.id
+            }
+        }
+
+        val record = RentalPaymentEntity(
+            id = existing?.id ?: 0L,
+            tenantId = tenantId,
+            ethiopianYear = ethiopianYear,
+            ethiopianMonth = ethiopianMonth,
+            expectedAmount = effectiveExpected,
+            paidAmount = totalPaid,
+            paymentDateMillis = if (totalPaid > 0) payMillis else existing?.paymentDateMillis,
+            paymentDateText = if (totalPaid > 0) payDateText else (existing?.paymentDateText ?: ""),
+            transactionId = linkedTxId,
+            status = status,
+            source = source,
+            notes = notes.ifBlank { existing?.notes ?: "" }
+        )
+        val id = db.rentalPaymentDao().upsert(record)
+        record.copy(id = id)
+    }
+
+    suspend fun deleteRentalPayment(id: Long) = withContext(Dispatchers.IO) {
+        db.rentalPaymentDao().deleteById(id)
+    }
+
+    // ---- Reports ----
+
+    suspend fun saveReportRecord(record: ReportRecordEntity): Long = withContext(Dispatchers.IO) {
+        db.reportRecordDao().insert(record)
+    }
+
+    suspend fun deleteReportRecord(id: Long) = withContext(Dispatchers.IO) {
+        db.reportRecordDao().deleteById(id)
+    }
+
+    suspend fun getAllTransactionsOnce(): List<TransactionEntity> =
+        withContext(Dispatchers.IO) { db.transactionDao().getAllOnce() }
+
+    suspend fun getAllTenantsOnce(): List<TenantEntity> =
+        withContext(Dispatchers.IO) { db.tenantDao().getAllOnce() }
+
+    suspend fun getAllRentalPaymentsOnce(): List<RentalPaymentEntity> =
+        withContext(Dispatchers.IO) { db.rentalPaymentDao().getAllOnce() }
+
+    // ---- Local JSON Backup & Restore ----
+
+    suspend fun exportBackupJson(): String = withContext(Dispatchers.IO) {
+        val root = JSONObject()
+        root.put("schemaVersion", 1)
+        root.put("exportedAt", System.currentTimeMillis())
+
+        val prefs = getPreferencesOnce()
+        root.put("preferences", JSONObject().apply {
+            put("themeMode", prefs.themeMode)
+            put("calendarSystem", prefs.calendarSystem)
+            put("language", prefs.language)
+            put("currencyCode", prefs.currencyCode)
+            put("openingTrackedBalance", prefs.openingTrackedBalance)
+            put("smsAutoDetectEnabled", prefs.smsAutoDetectEnabled)
+            put("notificationsEnabled", prefs.notificationsEnabled)
+        })
+
+        root.put("incomeCategories", JSONArray().apply {
+            db.incomeCategoryDao().getAllOnce().forEach { c ->
+                put(JSONObject().apply {
+                    put("id", c.id)
+                    put("name", c.name)
+                    put("isDefault", c.isDefault)
+                    put("sortOrder", c.sortOrder)
+                })
+            }
+        })
+
+        root.put("expenseCategories", JSONArray().apply {
+            db.expenseCategoryDao().getAllOnce().forEach { c ->
+                put(JSONObject().apply {
+                    put("id", c.id)
+                    put("name", DefaultFinanceCatalog.normalizeExpenseCategoryName(c.name))
+                    put("isDefault", c.isDefault)
+                    put("sortOrder", c.sortOrder)
+                })
+            }
+        })
+
+        root.put("expenseSubcategories", JSONArray().apply {
+            val catNameById = db.expenseCategoryDao().getAllOnce().associate { it.id to it.name }
+            db.expenseSubcategoryDao().getAllOnce().forEach { s ->
+                put(JSONObject().apply {
+                    put("categoryName", catNameById[s.categoryId] ?: DefaultFinanceCatalog.MISC_EXPENSE_CATEGORY)
+                    put("name", s.name)
+                    put("isDefault", s.isDefault)
+                })
+            }
+        })
+
+        root.put("transactions", JSONArray().apply {
+            db.transactionDao().getAllOnce().forEach { t ->
+                put(JSONObject().apply {
+                    put("referenceNumber", t.referenceNumber)
+                    put("type", t.type)
+                    put("transactionSubtype", t.transactionSubtype)
+                    put("amount", t.amount)
+                    put("baseAmount", t.baseAmount)
+                    put("totalAmount", t.totalAmount)
+                    put("serviceCharge", t.serviceCharge)
+                    put("vatAmount", t.vatAmount)
+                    put("disasterRecoveryCharge", t.disasterRecoveryCharge)
+                    put("sourceAccount", t.sourceAccount)
+                    put("destinationAccount", t.destinationAccount)
+                    put("bankName", t.bankName)
+                    put("counterpartyName", t.counterpartyName)
+                    put("timestampEpochMillis", t.timestampEpochMillis)
+                    put("ethiopianYear", t.ethiopianYear)
+                    put("ethiopianMonth", t.ethiopianMonth)
+                    put("ethiopianDay", t.ethiopianDay)
+                    if (t.accountBalanceAfter != null) put("accountBalanceAfter", t.accountBalanceAfter)
+                    put("categoryNameSnapshot", t.categoryNameSnapshot)
+                    put("subcategoryNameSnapshot", t.subcategoryNameSnapshot)
+                    put("reasonText", t.reasonText)
+                    put("notes", t.notes)
+                    put("source", t.source)
+                    put("smsSender", t.smsSender)
+                    put("smsHash", t.smsHash)
+                    put("status", t.status)
+                    put("isRentalRelated", t.isRentalRelated)
+                })
+            }
+        })
+
+        root.put("reasonHistory", JSONArray().apply {
+            db.reasonHistoryDao().getAllOnce().forEach { r ->
+                put(JSONObject().apply {
+                    put("recipientDisplayName", r.recipientDisplayName)
+                    put("categoryName", r.categoryName)
+                    put("subcategoryName", r.subcategoryName)
+                    put("reasonText", r.reasonText)
+                    put("usageCount", r.usageCount)
+                    put("lastUsedAt", r.lastUsedAt)
+                })
+            }
+        })
+
+        root.put("tenants", JSONArray().apply {
+            db.tenantDao().getAllOnce().forEach { t ->
+                put(JSONObject().apply {
+                    put("name", t.name)
+                    put("phoneNumber", t.phoneNumber)
+                    put("unitLabel", t.unitLabel)
+                    put("expectedMonthlyRent", t.expectedMonthlyRent)
+                    put("startEthYear", t.startEthYear)
+                    put("startEthMonth", t.startEthMonth)
+                    put("isActive", t.isActive)
+                    put("notes", t.notes)
+                })
+            }
+        })
+
+        root.put("rentalPayments", JSONArray().apply {
+            val tenantNameById = db.tenantDao().getAllOnce().associate { it.id to it.name }
+            db.rentalPaymentDao().getAllOnce().forEach { p ->
+                put(JSONObject().apply {
+                    put("tenantName", tenantNameById[p.tenantId] ?: "")
+                    put("ethiopianYear", p.ethiopianYear)
+                    put("ethiopianMonth", p.ethiopianMonth)
+                    put("expectedAmount", p.expectedAmount)
+                    put("paidAmount", p.paidAmount)
+                    if (p.paymentDateMillis != null) put("paymentDateMillis", p.paymentDateMillis)
+                    put("paymentDateText", p.paymentDateText)
+                    put("status", p.status)
+                    put("source", p.source)
+                    put("notes", p.notes)
+                })
+            }
+        })
+
+        root.toString(2)
+    }
+
+    suspend fun restoreBackupJson(json: String, replaceExisting: Boolean = false): BackupRestoreSummary =
+        withContext(Dispatchers.IO) {
+            val root = JSONObject(json)
+            if (replaceExisting) {
+                db.rentalPaymentDao().deleteAll()
+                db.tenantDao().deleteAll()
+                db.reasonHistoryDao().deleteAll()
+                db.transactionDao().deleteAll()
+                db.recipientDao().deleteAll()
+                db.senderDao().deleteAll()
+            }
+            ensureDefaultsSeeded()
+
+            var catCount = 0
+            root.optJSONArray("incomeCategories")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    if (addIncomeCategory(o.optString("name")) != null) catCount++
+                }
+            }
+            root.optJSONArray("expenseCategories")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    if (addExpenseCategory(o.optString("name")) != null) catCount++
+                }
+            }
+            root.optJSONArray("expenseSubcategories")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val catName = DefaultFinanceCatalog.normalizeExpenseCategoryName(o.optString("categoryName"))
+                    val catId = db.expenseCategoryDao().findByName(catName)?.id ?: continue
+                    addExpenseSubcategory(catId, o.optString("name"))
+                }
+            }
+
+            root.optJSONObject("preferences")?.let { p ->
+                updatePreferences { cur ->
+                    cur.copy(
+                        themeMode = p.optString("themeMode", cur.themeMode),
+                        calendarSystem = p.optString("calendarSystem", cur.calendarSystem),
+                        language = p.optString("language", cur.language),
+                        currencyCode = p.optString("currencyCode", cur.currencyCode),
+                        openingTrackedBalance = p.optDouble("openingTrackedBalance", cur.openingTrackedBalance),
+                        smsAutoDetectEnabled = p.optBoolean("smsAutoDetectEnabled", cur.smsAutoDetectEnabled),
+                        notificationsEnabled = p.optBoolean("notificationsEnabled", cur.notificationsEnabled)
+                    )
+                }
+            }
+
+            var txCount = 0
+            root.optJSONArray("transactions")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val type = o.optString("type", TransactionType.EXPENSE)
+                    val catNameRaw = o.optString("categoryNameSnapshot")
+                    val catId = if (catNameRaw.isNotBlank()) {
+                        if (type == TransactionType.EXPENSE) {
+                            addExpenseCategory(catNameRaw)
+                        } else {
+                            addIncomeCategory(catNameRaw)
+                        }
+                    } else null
+                    val subName = o.optString("subcategoryNameSnapshot")
+                    val subId = if (type == TransactionType.EXPENSE && catId != null && subName.isNotBlank()) {
+                        addExpenseSubcategory(catId, subName)
+                    } else null
+
+                    val txAmount = o.optDouble("amount", 0.0)
+                    val res = recordTransaction(
+                        type = type,
+                        amount = txAmount,
+                        counterpartyName = o.optString("counterpartyName"),
+                        timestampMillis = o.optLong("timestampEpochMillis", System.currentTimeMillis()),
+                        referenceNumber = o.optString("referenceNumber"),
+                        accountBalanceAfter = if (o.has("accountBalanceAfter") && !o.isNull("accountBalanceAfter")) o.optDouble("accountBalanceAfter") else null,
+                        categoryId = catId,
+                        subcategoryId = subId,
+                        reasonText = o.optString("reasonText"),
+                        notes = o.optString("notes"),
+                        source = o.optString("source", TransactionSource.MANUAL),
+                        smsSender = o.optString("smsSender"),
+                        smsHash = o.optString("smsHash"),
+                        status = o.optString("status", TransactionStatus.CONFIRMED),
+                        explicitEthYear = o.optInt("ethiopianYear", 0).takeIf { it > 0 },
+                        explicitEthMonth = o.optInt("ethiopianMonth", 0).takeIf { it in 1..13 },
+                        explicitEthDay = o.optInt("ethiopianDay", 0).takeIf { it in 1..30 },
+                        isRentalRelated = o.optBoolean("isRentalRelated", false),
+                        updateReasonMemory = false,
+                        baseAmount = o.optDouble("baseAmount", txAmount),
+                        totalAmount = o.optDouble("totalAmount", txAmount),
+                        serviceCharge = o.optDouble("serviceCharge", 0.0),
+                        vatAmount = o.optDouble("vatAmount", 0.0),
+                        disasterRecoveryCharge = o.optDouble("disasterRecoveryCharge", 0.0),
+                        sourceAccount = o.optString("sourceAccount", ""),
+                        destinationAccount = o.optString("destinationAccount", ""),
+                        bankName = o.optString("bankName", "CBE"),
+                        transactionSubtype = o.optString("transactionSubtype", TransactionSubtype.TRANSFER)
+                    )
+                    if (res is SaveTransactionResult.Inserted) txCount++
+                }
+            }
+
+            var rhCount = 0
+            root.optJSONArray("reasonHistory")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val catName = DefaultFinanceCatalog.normalizeExpenseCategoryName(o.optString("categoryName"))
+                    val catId = addExpenseCategory(catName) ?: continue
+                    val subName = o.optString("subcategoryName")
+                    val subId = if (subName.isNotBlank()) addExpenseSubcategory(catId, subName) else null
+                    recordReasonMemory(
+                        recipientDisplayName = o.optString("recipientDisplayName"),
+                        categoryId = catId,
+                        categoryName = catName,
+                        subcategoryId = subId,
+                        subcategoryName = subName,
+                        reasonText = o.optString("reasonText")
+                    )
+                    rhCount++
+                }
+            }
+
+            var tenantCount = 0
+            val tenantIdByName = mutableMapOf<String, Long>()
+            root.optJSONArray("tenants")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val name = o.optString("name").trim()
+                    if (name.isEmpty()) continue
+                    val id = upsertTenant(
+                        TenantEntity(
+                            name = name,
+                            phoneNumber = o.optString("phoneNumber"),
+                            unitLabel = o.optString("unitLabel"),
+                            expectedMonthlyRent = o.optDouble("expectedMonthlyRent", 0.0),
+                            startEthYear = o.optInt("startEthYear", 2019),
+                            startEthMonth = o.optInt("startEthMonth", 1),
+                            isActive = o.optBoolean("isActive", true),
+                            notes = o.optString("notes")
+                        )
+                    )
+                    tenantIdByName[name.lowercase(Locale.US)] = id
+                    tenantCount++
+                }
+            }
+
+            var rpCount = 0
+            root.optJSONArray("rentalPayments")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val tName = o.optString("tenantName").trim()
+                    val tId = tenantIdByName[tName.lowercase(Locale.US)]
+                        ?: db.tenantDao().findByName(tName)?.id
+                        ?: continue
+                    val existing = db.rentalPaymentDao().findForTenantMonth(
+                        tId, o.optInt("ethiopianYear"), o.optInt("ethiopianMonth")
+                    )
+                    db.rentalPaymentDao().upsert(
+                        RentalPaymentEntity(
+                            id = existing?.id ?: 0L,
+                            tenantId = tId,
+                            ethiopianYear = o.optInt("ethiopianYear"),
+                            ethiopianMonth = o.optInt("ethiopianMonth"),
+                            expectedAmount = o.optDouble("expectedAmount", 0.0),
+                            paidAmount = o.optDouble("paidAmount", 0.0),
+                            paymentDateMillis = if (o.has("paymentDateMillis") && !o.isNull("paymentDateMillis")) o.optLong("paymentDateMillis") else null,
+                            paymentDateText = o.optString("paymentDateText"),
+                            status = o.optString("status", RentalStatus.UNPAID),
+                            source = o.optString("source", TransactionSource.MANUAL),
+                            notes = o.optString("notes")
+                        )
+                    )
+                    rpCount++
+                }
+            }
+
+            BackupRestoreSummary(
+                transactionsRestored = txCount,
+                tenantsRestored = tenantCount,
+                rentalPaymentsRestored = rpCount,
+                reasonHistoriesRestored = rhCount,
+                categoriesRestored = catCount
+            )
+        }
+
+    companion object {
+        fun normalizeKey(raw: String): String =
+            raw.trim().lowercase(Locale.US).replace("\\s+".toRegex(), " ")
+    }
+}

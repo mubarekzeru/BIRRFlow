@@ -1,0 +1,6 @@
+{
+  "name": "CBE Money Tracker",
+  "description": "Offline personal finance tracker for Commercial Bank of Ethiopia transactions, smart expense reason memory, rental income management, Ethiopian calendar analytics, and Excel reports.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
