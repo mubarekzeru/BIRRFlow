@@ -262,4 +262,70 @@ class CbeRealSmsParserUnitTest {
         val hash2 = CbeSmsParser.computeSmsHash("cbe", formattedWithUrl)
         assertEquals(hash1, hash2)
     }
+
+    @Test
+    fun `parses English available and remaining balance variants with exact decimal precision`() {
+        val availSms = "Dear Mubarek Zeru You have successfully transferred ETB 500.00 from account 1********6587 to account 1********1668 (Medina Humed Mohammed). Available balance: ETB 296.70. Thanks for Banking with CBE."
+        val res1 = CbeSmsParser.parse("CBE", availSms)
+        assertTrue("Expected Success, got $res1", res1 is ParsedSmsResult.Success)
+        val tx1 = (res1 as ParsedSmsResult.Success).transaction
+        assertEquals(500.00, tx1.amount, 0.001)
+        assertEquals(296.70, tx1.currentBalance ?: -1.0, 0.001)
+
+        val remSms = "Dear Mubarek Zeru You have received ETB 2,200.00 from account 1********1937 (Mohamed Awol Ahmed) to your account 1********6587. Remaining balance is ETB 3,795.70. Thanks for Banking with CBE."
+        val res2 = CbeSmsParser.parse("CBE", remSms)
+        assertTrue("Expected Success, got $res2", res2 is ParsedSmsResult.Success)
+        val tx2 = (res2 as ParsedSmsResult.Success).transaction
+        assertEquals(2200.00, tx2.amount, 0.001)
+        assertEquals(3795.70, tx2.currentBalance ?: -1.0, 0.001)
+    }
+
+    @Test
+    fun `parses Amharic CBE incoming and outgoing SMS balances accurately`() {
+        val amharicOutgoing = "ውድ ደንበኛችን ከሂሳብ ቁጥር 1********6587 ብር 3,000.00 ወደ 1********1668 ተላልፏል። አሁን ያለዎት ቀሪ ሂሳብዎ ብር 296.70 ነው። CBE"
+        val resOut = CbeSmsParser.parse("CBE", amharicOutgoing)
+        assertTrue("Expected Success for Amharic outgoing SMS, got $resOut", resOut is ParsedSmsResult.Success)
+        val txOut = (resOut as ParsedSmsResult.Success).transaction
+        assertEquals(TransactionType.EXPENSE, txOut.transactionType)
+        assertEquals(3000.00, txOut.amount, 0.001)
+        assertEquals(296.70, txOut.currentBalance ?: -1.0, 0.001)
+
+        val amharicIncoming = "ውድ ደንበኛችን ወደ ሂሳብ ቁጥር 1********6587 ብር 2,200.00 ገቢ ሆኗል። ቀሪ ሂሳብ 3,795.70 ብር። CBE"
+        val resIn = CbeSmsParser.parse("CBE", amharicIncoming)
+        assertTrue("Expected Success for Amharic incoming SMS, got $resIn", resIn is ParsedSmsResult.Success)
+        val txIn = (resIn as ParsedSmsResult.Success).transaction
+        assertEquals(TransactionType.INCOME, txIn.transactionType)
+        assertEquals(2200.00, txIn.amount, 0.001)
+        assertEquals(3795.70, txIn.currentBalance ?: -1.0, 0.001)
+    }
+
+    @Test
+    fun `sms without explicit balance leaves accountBalanceAfter null and never treats transaction amount as balance`() {
+        val noBalanceSms = "Dear Mubarek Zeru You have successfully transferred ETB 500.00 from account 1********6587 to account 1********1668 (Medina Humed Mohammed). Thanks for Banking with CBE."
+        val res = CbeSmsParser.parse("CBE", noBalanceSms)
+        assertTrue("Expected Success, got $res", res is ParsedSmsResult.Success)
+        val tx = (res as ParsedSmsResult.Success).transaction
+        assertEquals(500.00, tx.amount, 0.001)
+        assertNull("Transaction amount must never be treated as account balance", tx.accountBalanceAfter)
+        assertNull("currentBalance must be null when SMS omits balance", tx.currentBalance)
+    }
+
+    @Test
+    fun `same-day date-only text in SMS preserves exact SMS receive timestamp ordering`() {
+        val t1 = 1_765_000_100_000L // e.g. same calendar day, earlier minute
+        val t2 = t1 + 60_000L       // 1 minute later on the exact same calendar day
+        val sdf = java.text.SimpleDateFormat("dd/MM/yyyy", java.util.Locale.US)
+        val dateStr = sdf.format(java.util.Date(t1))
+
+        val sms1 = "Dear Customer You have received ETB 2,200.00 on $dateStr from account 1********1937 (Mohamed Awol Ahmed) to your account 1********6587. Your current balance is ETB 3,795.70. Thanks for Banking with CBE."
+        val sms2 = "Dear Customer You have successfully transferred ETB 3,000.00 on $dateStr from account 1********6587 to account 1********1668 (Medina Humed Mohammed). Your current balance is ETB 266.70. Thanks for Banking with CBE."
+
+        val parsed1 = (CbeSmsParser.parse("CBE", sms1, receivedTimestampMillis = t1) as ParsedSmsResult.Success).transaction
+        val parsed2 = (CbeSmsParser.parse("CBE", sms2, receivedTimestampMillis = t2) as ParsedSmsResult.Success).transaction
+
+        assertEquals(t1, parsed1.timestampMillis)
+        assertEquals(t2, parsed2.timestampMillis)
+        assertTrue("Newer same-day SMS must retain strictly greater timestamp", parsed2.timestampMillis > parsed1.timestampMillis)
+    }
 }
+

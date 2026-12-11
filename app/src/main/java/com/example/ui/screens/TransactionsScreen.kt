@@ -39,6 +39,7 @@ import com.example.data.db.TransactionSource
 import com.example.data.db.TransactionStatus
 import com.example.data.db.TransactionType
 import com.example.data.db.UserPreferenceEntity
+import com.example.data.repository.FinanceRepository
 import com.example.ui.components.EmptyStateCard
 import com.example.ui.components.SectionCard
 import com.example.ui.components.TransactionRowItem
@@ -96,6 +97,9 @@ fun TransactionsScreen(
 
     val totalIn = remember(filtered) { filtered.filter { it.type == TransactionType.INCOME }.sumOf { it.amount } }
     val totalOut = remember(filtered) { filtered.filter { it.type == TransactionType.EXPENSE }.sumOf { it.amount } }
+    val authoritativeCbeBalance = remember(preferences, transactions) {
+        FinanceRepository.resolveAuthoritativeCbeBalance(preferences, transactions)
+    }
 
     Scaffold(
         floatingActionButton = {
@@ -156,11 +160,12 @@ fun TransactionsScreen(
                         }
                         if (fixedTypeFilter == null) {
                             Column {
-                                Text("Net", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text("CBE Balance", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 Text(
-                                    formatCurrency(totalIn - totalOut, preferences.currencyCode),
+                                    authoritativeCbeBalance?.let { formatCurrency(it, preferences.currencyCode) } ?: "—",
                                     style = MaterialTheme.typography.titleMedium.copy(fontFamily = MonoFontFamily),
-                                    fontWeight = FontWeight.Bold
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.testTag("ledger_cbe_balance")
                                 )
                             }
                         }

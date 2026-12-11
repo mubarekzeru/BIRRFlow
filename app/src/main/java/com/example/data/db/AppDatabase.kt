@@ -21,7 +21,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ReportRecordEntity::class,
         UserPreferenceEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -65,7 +65,37 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
-        val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3)
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE user_preferences ADD COLUMN latestCbeBalance REAL DEFAULT NULL")
+                db.execSQL("ALTER TABLE user_preferences ADD COLUMN latestCbeBalanceTimestamp INTEGER NOT NULL DEFAULT 0")
+                // Immediately synchronize persisted CBE account balance from the newest valid CBE SMS in DB
+                db.execSQL(
+                    """
+                    UPDATE user_preferences
+                    SET latestCbeBalance = (
+                        SELECT accountBalanceAfter FROM transactions
+                        WHERE status != 'FAILED'
+                          AND source = 'CBE_SMS'
+                          AND accountBalanceAfter IS NOT NULL
+                        ORDER BY timestampEpochMillis DESC, id DESC
+                        LIMIT 1
+                    ),
+                    latestCbeBalanceTimestamp = COALESCE((
+                        SELECT timestampEpochMillis FROM transactions
+                        WHERE status != 'FAILED'
+                          AND source = 'CBE_SMS'
+                          AND accountBalanceAfter IS NOT NULL
+                        ORDER BY timestampEpochMillis DESC, id DESC
+                        LIMIT 1
+                    ), 0)
+                    WHERE id = 1
+                    """.trimIndent()
+                )
+            }
+        }
+
+        val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
 
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
@@ -101,8 +131,8 @@ abstract class AppDatabase : RoomDatabase() {
                 db.execSQL(
                     """
                     INSERT OR IGNORE INTO user_preferences
-                    (id, themeMode, calendarSystem, language, currencyCode, openingTrackedBalance, smsAutoDetectEnabled, notificationsEnabled, lastSmsSyncMillis)
-                    VALUES (1, 'DARK', 'ETHIOPIAN', 'BILINGUAL', 'ETB', 0.0, 1, 1, 0)
+                    (id, themeMode, calendarSystem, language, currencyCode, openingTrackedBalance, smsAutoDetectEnabled, notificationsEnabled, lastSmsSyncMillis, latestCbeBalance, latestCbeBalanceTimestamp)
+                    VALUES (1, 'DARK', 'ETHIOPIAN', 'BILINGUAL', 'ETB', 0.0, 1, 1, 0, NULL, 0)
                     """.trimIndent()
                 )
 

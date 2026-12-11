@@ -152,7 +152,7 @@ class CbeSmsProcessor(
                     val sender = cursor.getString(addrIdx).orEmpty()
                     val body = cursor.getString(bodyIdx).orEmpty()
                     val dateMillis = cursor.getLong(dateIdx)
-                    if (!CbeSmsParser.isLikelyCbeSender(sender) && !body.lowercase().contains("cbe")) {
+                    if (!CbeSmsParser.isLikelyCbeSender(sender) && !CbeSmsParser.containsCbeBankIdentifier(body)) {
                         continue
                     }
                     scanned++
@@ -172,6 +172,7 @@ class CbeSmsProcessor(
                     }
                 }
             }
+            repository.syncAuthoritativeCbeBalanceFromDatabase()
             repository.updatePreferences { it.copy(lastSmsSyncMillis = System.currentTimeMillis()) }
         } catch (_: SecurityException) {
             return@withContext SmsInboxScanSummary(0, 0, 0, 0, permissionGranted = false)

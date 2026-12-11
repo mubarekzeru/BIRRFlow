@@ -370,5 +370,7 @@ data class UserPreferenceEntity(
     val openingTrackedBalance: Double = 0.0,
     val smsAutoDetectEnabled: Boolean = true,
     val notificationsEnabled: Boolean = true,
-    val lastSmsSyncMillis: Long = 0L
+    val lastSmsSyncMillis: Long = 0L,
+    val latestCbeBalance: Double? = null,
+    val latestCbeBalanceTimestamp: Long = 0L
 )

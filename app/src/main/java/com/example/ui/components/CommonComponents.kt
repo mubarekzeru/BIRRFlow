@@ -314,6 +314,13 @@ fun TransactionRowItem(
                     color = if (isIncome) EmeraldIncome else CoralExpense,
                     fontWeight = FontWeight.Bold
                 )
+                if (transaction.source == TransactionSource.CBE_SMS && transaction.accountBalanceAfter != null) {
+                    Text(
+                        text = "Bal: ${formatCurrency(transaction.accountBalanceAfter, currencyCode)}",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 if (isPending && onConfirmReasonClick != null) {
                     Spacer(modifier = Modifier.height(4.dp))
                     TextButton(

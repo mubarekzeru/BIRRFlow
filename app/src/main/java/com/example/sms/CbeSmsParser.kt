@@ -105,7 +105,7 @@ object CbeSmsParser {
         FORMAT_2_INCOMING_TRANSFER_PHRASE,
         "credited with", "has been credited", "credited by", "received etb",
         "deposited", "credit alert", "transfer received",
-        "inward transfer", "ገቢ ሆኗል", "ተቀብለዋል"
+        "inward transfer", "ገቢ ሆኗል", "ገቢ ተደርጓል", "ተቀብለዋል", "ተጨምሯል", "ተላከልዎ"
     )
 
     private val debitIndicators = listOf(
@@ -114,43 +114,47 @@ object CbeSmsParser {
         "debited with", "has been debited", "debited by", "transferred etb",
         "you have transferred", "you have sent", "sent etb", "paid etb",
         "debit alert", "withdrawn", "purchase of", "payment of", "deducted",
-        "ወጪ ሆኗል", "ልከዋል"
+        "ወጪ ሆኗል", "ወጪ ተደርጓል", "ልከዋል", "ተላልፏል", "አስተላልፈዋል",
+        "ተቀንሷል", "ተከፍሏል", "ከፍለዋል", "ወስደዋል"
     )
 
     private val balancePatterns = listOf(
-        Regex("""(?:your\s+)?(?:current\s+balance|avail(?:able)?\.?\s*bal(?:ance)?|new\s+balance|account\s+balance|balance)\s*(?:is|[:=-])?\s*(?:ETB|Birr|Br\.?)?\s*$MONEY_NUM(?:\s*(?:ETB|Birr|Br\.?))?""", RegexOption.IGNORE_CASE),
-        Regex("""(?:bal\.?)\s*(?:is|[:=-])?\s*(?:ETB|Birr|Br\.?)?\s*$MONEY_NUM(?:\s*(?:ETB|Birr|Br\.?))?""", RegexOption.IGNORE_CASE)
+        // English CBE balance phrases (current, available, remaining, new, closing, account balance)
+        Regex("""(?:your\s+)?(?:current\s+account\s+balance|current\s+balance|avail(?:able)?\.?\s*bal(?:ance)?|remaining\s+balance|new\s+balance|closing\s+balance|ending\s+balance|present\s+balance|account\s+balance|your\s+balance|balance)\s*(?:is|[:=-])?\s*(?:ETB|Birr|Br\.?|ብር)?\s*$MONEY_NUM(?:\s*(?:ETB|Birr|Br\.?|ብር))?""", RegexOption.IGNORE_CASE),
+        Regex("""\b(?:bal\.?)\s*(?:is|[:=-])?\s*(?:ETB|Birr|Br\.?|ብር)?\s*$MONEY_NUM(?:\s*(?:ETB|Birr|Br\.?|ብር))?""", RegexOption.IGNORE_CASE),
+        // Amharic CBE balance phrases (ቀሪ ሂሳብዎ / ቀሪ ሒሳብዎ / ቀሪ ሂሳብ / አሁን ያለዎት ቀሪ ሂሳብ / የሂሳብዎ ቀሪ)
+        Regex("""(?:አሁን\s+ያለዎት\s+|ያለዎት\s+|የአሁኑ\s+)?(?:ቀሪ\s+ሂሳብዎ|ቀሪ\s+ሒሳብዎ|ቀሪ\s+ሂሳብ|ቀሪ\s+ሒሳብ|የሂሳብዎ\s+ቀሪ|የሒሳብዎ\s+ቀሪ)\s*(?:[:=-]|ነው)?\s*(?:ETB|Birr|Br\.?|ብር)?\s*$MONEY_NUM(?:\s*(?:ETB|Birr|Br\.?|ብር))?""", RegexOption.IGNORE_CASE)
     )
 
     private val serviceChargePattern = Regex(
-        """service\s+charge(?:\s+of)?\s*(?:ETB|Birr|Br\.?)?\s*$MONEY_NUM(?:\s*(?:ETB|Birr|Br\.?))?""",
+        """service\s+charge(?:\s+of)?\s*(?:ETB|Birr|Br\.?|ብር)?\s*$MONEY_NUM(?:\s*(?:ETB|Birr|Br\.?|ብር))?""",
         RegexOption.IGNORE_CASE
     )
 
     private val vatPattern = Regex(
-        """\bVAT(?:\s*\([^)]*\))?(?:\s+of)?\s*(?:ETB|Birr|Br\.?)?\s*$MONEY_NUM(?:\s*(?:ETB|Birr|Br\.?))?""",
+        """\bVAT(?:\s*\([^)]*\))?(?:\s+of)?\s*(?:ETB|Birr|Br\.?|ብር)?\s*$MONEY_NUM(?:\s*(?:ETB|Birr|Br\.?|ብር))?""",
         RegexOption.IGNORE_CASE
     )
 
     private val disasterRecoveryPattern = Regex(
-        """disaster\s+recovery(?:\s+(?:charge|fee))?(?:\s*\([^)]*\))?(?:\s+of)?\s*(?:ETB|Birr|Br\.?)?\s*$MONEY_NUM(?:\s*(?:ETB|Birr|Br\.?))?""",
+        """disaster\s+recovery(?:\s+(?:charge|fee))?(?:\s*\([^)]*\))?(?:\s+of)?\s*(?:ETB|Birr|Br\.?|ብር)?\s*$MONEY_NUM(?:\s*(?:ETB|Birr|Br\.?|ብር))?""",
         RegexOption.IGNORE_CASE
     )
 
     private val explicitTotalPattern = Regex(
-        """(?:with\s+)?total(?:\s+(?:amount|debited|charge))?(?:\s+of)?\s*(?:ETB|Birr|Br\.?)?\s*$MONEY_NUM(?:\s*(?:ETB|Birr|Br\.?))?""",
+        """(?:with\s+)?total(?:\s+(?:amount|debited|charge))?(?:\s+of)?\s*(?:ETB|Birr|Br\.?|ብር)?\s*$MONEY_NUM(?:\s*(?:ETB|Birr|Br\.?|ብር))?""",
         RegexOption.IGNORE_CASE
     )
 
     private val verbAnchoredAmountPattern = Regex(
-        """(?:a\s+debit\s+transaction\s+of|debit\s+transaction\s+of|successfully\s+transferred|transferred|received|credited\s+with|debited\s+with|paid|sent|withdrawn|deposited)\s*(?:of\s*)?(?:ETB|Birr|Br\.?)?\s*$MONEY_NUM""",
+        """(?:a\s+debit\s+transaction\s+of|debit\s+transaction\s+of|successfully\s+transferred|transferred|received|credited\s+with|debited\s+with|paid|sent|withdrawn|deposited)\s*(?:of\s*)?(?:ETB|Birr|Br\.?|ብር)?\s*$MONEY_NUM""",
         RegexOption.IGNORE_CASE
     )
 
     private val amountPatterns = listOf(
         verbAnchoredAmountPattern,
-        Regex("""(?:ETB|Birr|Br\.?)\s*$MONEY_NUM""", RegexOption.IGNORE_CASE),
-        Regex("""$MONEY_NUM\s*(?:ETB|Birr|Br\.?)""", RegexOption.IGNORE_CASE)
+        Regex("""(?:ETB|Birr|Br\.?|ብር)\s*$MONEY_NUM""", RegexOption.IGNORE_CASE),
+        Regex("""$MONEY_NUM\s*(?:ETB|Birr|Br\.?|ብር)""", RegexOption.IGNORE_CASE)
     )
 
     private val referencePatterns = listOf(
@@ -229,14 +233,23 @@ object CbeSmsParser {
         return cbeSenderKeywords.any { lower.contains(it) }
     }
 
-    fun isLikelyCbeBody(body: String): Boolean {
+    fun containsCbeBankIdentifier(body: String): Boolean {
         val lower = body.lowercase(Locale.US)
         return lower.contains("cbe") ||
             lower.contains("commercial bank of ethiopia") ||
+            body.contains("ንግድ ባንክ")
+    }
+
+    fun isLikelyCbeBody(body: String): Boolean {
+        val lower = body.lowercase(Locale.US)
+        return containsCbeBankIdentifier(body) ||
             lower.contains("etb") ||
             lower.contains("birr") ||
             lower.contains("acct") ||
-            lower.contains("account")
+            lower.contains("account") ||
+            body.contains("ብር") ||
+            body.contains("ቀሪ ሂሳብ") ||
+            body.contains("ቀሪ ሒሳብ")
     }
 
     fun parse(
@@ -261,7 +274,7 @@ object CbeSmsParser {
 
         val senderOk = isLikelyCbeSender(sender)
         val bodyOk = isLikelyCbeBody(cleanBody)
-        if (requireCbeSender && !senderOk && !cleanBody.lowercase(Locale.US).contains("cbe")) {
+        if (requireCbeSender && !senderOk && !containsCbeBankIdentifier(cleanBody)) {
             return ParsedSmsResult.Unrecognized("Not a CBE sender")
         }
         if (!senderOk && !bodyOk) {
@@ -688,7 +701,11 @@ object CbeSmsParser {
             try {
                 val sdf = SimpleDateFormat(fmt, Locale.US).apply { isLenient = false }
                 val parsed = sdf.parse(match.groupValues[1])
-                if (parsed != null) return parsed.time
+                if (parsed != null) {
+                    // Preserve exact SMS receive time when the inline date-only string is the same calendar day
+                    val diffMs = kotlin.math.abs(fallbackMillis - parsed.time)
+                    return if (diffMs < 86_400_000L) fallbackMillis else parsed.time
+                }
             } catch (_: Exception) {
             }
         }

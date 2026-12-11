@@ -54,6 +54,7 @@ import com.example.data.db.TransactionEntity
 import com.example.data.db.TransactionStatus
 import com.example.data.db.TransactionType
 import com.example.data.db.UserPreferenceEntity
+import com.example.data.repository.FinanceRepository
 import com.example.domain.AnalyticsEngine
 import com.example.domain.AnalyticsFilter
 import com.example.domain.AnalyticsPeriod
@@ -102,9 +103,8 @@ fun DashboardScreen(
         AnalyticsEngine.analyze(validTx, AnalyticsFilter(period = AnalyticsPeriod.THIS_MONTH), preferences.calendarSystem)
     }
 
-    val calculatedTrackedBalance = preferences.openingTrackedBalance + allTimeAnalytics.netCashFlow
-    val latestCbeSmsBalance = remember(validTx) {
-        validTx.firstOrNull { it.accountBalanceAfter != null }?.accountBalanceAfter
+    val authoritativeCbeBalance = remember(preferences, validTx) {
+        FinanceRepository.resolveAuthoritativeCbeBalance(preferences, validTx)
     }
 
     val todayHeader = remember(preferences.calendarSystem) {
@@ -171,7 +171,7 @@ fun DashboardScreen(
             }
         }
 
-        // Premium Banking Hero Balance Card (Explicitly distinguishing Tracked Balance vs CBE SMS Balance)
+        // Premium Banking Hero Balance Card (Authoritative CBE SMS Balance as primary source of truth)
         item {
             Surface(
                 modifier = Modifier.fillMaxWidth(),
@@ -194,20 +194,32 @@ fun DashboardScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Calculated Tracked Balance",
+                                    text = "CBE Account Balance",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = Color(0xFF93C5FD)
                                 )
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
-                                    text = formatCurrency(calculatedTrackedBalance, preferences.currencyCode),
+                                    text = authoritativeCbeBalance?.let { formatCurrency(it, preferences.currencyCode) } ?: "—",
                                     style = MaterialTheme.typography.displaySmall.copy(fontFamily = MonoFontFamily),
                                     color = Color.White,
-                                    fontWeight = FontWeight.Bold
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.testTag("hero_cbe_balance")
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = if (authoritativeCbeBalance != null) {
+                                        "Synced directly from latest CBE bank SMS"
+                                    } else {
+                                        "Waiting for a CBE SMS with reported balance"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFF94A3B8)
                                 )
                             }
+                            Spacer(modifier = Modifier.width(8.dp))
                             Box(
                                 modifier = Modifier
                                     .size(44.dp)
@@ -216,15 +228,15 @@ fun DashboardScreen(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
-                                    Icons.Rounded.AccountBalanceWallet,
-                                    contentDescription = "Tracked Balance",
+                                    Icons.Rounded.AccountBalance,
+                                    contentDescription = "CBE Account Balance",
                                     tint = CyanAccent,
                                     modifier = Modifier.size(24.dp)
                                 )
                             }
                         }
 
-                        // Explicit CBE SMS Balance distinction row
+                        // Separate Cash-Flow Analytics Strip (never treated as bank account balance)
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = Navy900.copy(alpha = 0.65f),
@@ -237,29 +249,33 @@ fun DashboardScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.weight(1f)
+                                ) {
                                     Icon(
-                                        Icons.Rounded.AccountBalance,
-                                        contentDescription = "CBE Balance",
+                                        Icons.Rounded.AccountBalanceWallet,
+                                        contentDescription = "Tracked Net Cash Flow",
                                         tint = CyanAccent,
                                         modifier = Modifier.size(16.dp)
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Column {
                                         Text(
-                                            text = "Latest CBE SMS Account Balance",
+                                            text = "Tracked Net Cash Flow",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = Color(0xFFBFDBFE)
                                         )
                                         Text(
-                                            text = "Reported directly by CBE (separate from non-CBE cash)",
+                                            text = "Recorded Income − Expenses (separate from bank balance)",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = Color(0xFF94A3B8)
                                         )
                                     }
                                 }
+                                Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = latestCbeSmsBalance?.let { formatCurrency(it, preferences.currencyCode) } ?: "—",
+                                    text = formatCurrency(allTimeAnalytics.netCashFlow, preferences.currencyCode),
                                     style = MaterialTheme.typography.labelLarge.copy(fontFamily = MonoFontFamily),
                                     color = Color.White,
                                     fontWeight = FontWeight.Bold

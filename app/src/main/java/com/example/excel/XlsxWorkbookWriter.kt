@@ -7,6 +7,7 @@ import com.example.data.db.RentalPaymentEntity
 import com.example.data.db.ReportType
 import com.example.data.db.TenantEntity
 import com.example.data.db.TransactionEntity
+import com.example.data.db.TransactionSource
 import com.example.data.db.TransactionStatus
 import com.example.data.db.TransactionType
 import com.example.domain.AnalyticsEngine
@@ -94,7 +95,8 @@ object XlsxWorkbookWriter {
         openingTrackedBalance: Double,
         transactions: List<TransactionEntity>,
         tenants: List<TenantEntity>,
-        rentalPayments: List<RentalPaymentEntity>
+        rentalPayments: List<RentalPaymentEntity>,
+        latestCbeBalance: Double? = null
     ): ExportResult {
         val validTx = transactions
             .filter { it.status != TransactionStatus.FAILED }
@@ -113,7 +115,7 @@ object XlsxWorkbookWriter {
             sheets += buildTransactionsSheet(validTx, useEth)
             sheets += buildIncomeSheet(validTx, useEth)
             sheets += buildExpensesSheet(validTx, useEth)
-            sheets += buildFinancialSummarySheet(validTx, openingTrackedBalance, periodLabel, chartIdx = 1)
+            sheets += buildFinancialSummarySheet(validTx, periodLabel, latestCbeBalance, chartIdx = 1)
             sheets += buildExpenseAnalyticsSheet(validTx, analytics, chartIdx = 2)
             sheets += buildIncomeAnalyticsSheet(validTx, analytics)
             sheets += buildRentalManagementSheet(tenants, rentalPayments, useEth)
@@ -133,7 +135,7 @@ object XlsxWorkbookWriter {
                 sheets += buildRentalManagementSheet(tenants, rentalPayments, useEth)
             }
             ReportType.ANALYTICS_ONLY -> {
-                sheets += buildFinancialSummarySheet(validTx, openingTrackedBalance, periodLabel, chartIdx = 1)
+                sheets += buildFinancialSummarySheet(validTx, periodLabel, latestCbeBalance, chartIdx = 1)
                 sheets += buildExpenseAnalyticsSheet(validTx, analytics, chartIdx = 2)
                 sheets += buildIncomeAnalyticsSheet(validTx, analytics)
                 sheets += buildAnnualSummarySheet(validTx, useEth, chartIdx = 3)
@@ -283,8 +285,8 @@ object XlsxWorkbookWriter {
     // ---- Sheet 4: Financial Summary ----
     private fun buildFinancialSummarySheet(
         txList: List<TransactionEntity>,
-        openingBalance: Double,
         periodLabel: String,
+        latestCbeBalance: Double?,
         chartIdx: Int
     ): SheetSpec {
         val incomes = txList.filter { it.type == TransactionType.INCOME }
@@ -292,18 +294,26 @@ object XlsxWorkbookWriter {
         val totalIncome = incomes.sumOf { it.amount }
         val totalExpenses = expenses.sumOf { it.amount }
         val netCashFlow = totalIncome - totalExpenses
-        val closingBalance = openingBalance + netCashFlow
         val avgAmount = if (txList.isNotEmpty()) txList.sumOf { it.amount } / txList.size else 0.0
-        val latestCbeBal = txList.firstOrNull { it.accountBalanceAfter != null }?.accountBalanceAfter
+        val authoritativeCbeBal = latestCbeBalance ?: txList
+            .filter {
+                it.status != TransactionStatus.FAILED &&
+                    it.source == TransactionSource.CBE_SMS &&
+                    it.accountBalanceAfter != null
+            }
+            .maxWithOrNull(compareBy<TransactionEntity> { it.timestampEpochMillis }.thenBy { it.id })
+            ?.accountBalanceAfter
 
         val rows = listOf(
             headerRow("Financial Metric ($periodLabel)", "Amount / Value", "Notes"),
             listOf(CellVal.Text("Total Income"), CellVal.Number(totalIncome, STYLE_CURRENCY), CellVal.Text("All recorded incoming transfers & income")),
             listOf(CellVal.Text("Total Expenses", STYLE_ZEBRA_TEXT), CellVal.Number(totalExpenses, STYLE_ZEBRA_CURRENCY), CellVal.Text("All recorded outgoing transfers & expenses", STYLE_ZEBRA_TEXT)),
-            listOf(CellVal.Text("Net Cash Flow", STYLE_TOTAL_LABEL), CellVal.Formula("B2-B3", netCashFlow, STYLE_TOTAL_CURRENCY), CellVal.Text("Total Income minus Total Expenses", STYLE_TOTAL_LABEL)),
-            listOf(CellVal.Text("Opening Tracked Balance"), CellVal.Number(openingBalance, STYLE_CURRENCY), CellVal.Text("User-configured starting balance")),
-            listOf(CellVal.Text("Closing Tracked Balance", STYLE_TOTAL_LABEL), CellVal.Formula("B5+B4", closingBalance, STYLE_TOTAL_CURRENCY), CellVal.Text("Calculated tracked balance (distinct from CBE balance)", STYLE_TOTAL_LABEL)),
-            listOf(CellVal.Text("Latest Reported CBE Balance", STYLE_ZEBRA_TEXT), if (latestCbeBal != null) CellVal.Number(latestCbeBal, STYLE_ZEBRA_CURRENCY) else CellVal.Text("Not available", STYLE_ZEBRA_TEXT), CellVal.Text("Last balance reported in a CBE SMS alert", STYLE_ZEBRA_TEXT)),
+            listOf(CellVal.Text("Net Cash Flow", STYLE_TOTAL_LABEL), CellVal.Formula("B2-B3", netCashFlow, STYLE_TOTAL_CURRENCY), CellVal.Text("Total Income minus Total Expenses (cash flow only)", STYLE_TOTAL_LABEL)),
+            listOf(
+                CellVal.Text("Current CBE Account Balance", STYLE_TOTAL_LABEL),
+                if (authoritativeCbeBal != null) CellVal.Number(authoritativeCbeBal, STYLE_TOTAL_CURRENCY) else CellVal.Text("Not available", STYLE_TOTAL_LABEL),
+                CellVal.Text("Authoritative balance reported by newest CBE SMS", STYLE_TOTAL_LABEL)
+            ),
             listOf(CellVal.Text("Incoming Transaction Count"), CellVal.Number(incomes.size.toDouble(), STYLE_INTEGER), CellVal.Text("Completed credit transactions")),
             listOf(CellVal.Text("Outgoing Transaction Count", STYLE_ZEBRA_TEXT), CellVal.Number(expenses.size.toDouble(), STYLE_INTEGER), CellVal.Text("Completed debit transactions", STYLE_ZEBRA_TEXT)),
             listOf(CellVal.Text("Average Transaction Amount"), CellVal.Number(avgAmount, STYLE_CURRENCY), CellVal.Text("Mean amount across all transactions"))

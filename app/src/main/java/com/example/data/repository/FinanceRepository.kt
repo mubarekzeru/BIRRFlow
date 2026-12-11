@@ -101,6 +101,7 @@ class FinanceRepository(private val db: AppDatabase) {
                 }
             }
         }
+        syncAuthoritativeCbeBalanceFromDatabase()
     }
 
     suspend fun getPreferencesOnce(): UserPreferenceEntity = withContext(Dispatchers.IO) {
@@ -111,6 +112,61 @@ class FinanceRepository(private val db: AppDatabase) {
         withContext(Dispatchers.IO) {
             val current = db.userPreferenceDao().getOnce() ?: UserPreferenceEntity()
             db.userPreferenceDao().save(transform(current))
+        }
+
+    /**
+     * Updates the persisted authoritative CBE balance ONLY when the incoming CBE SMS carries an
+     * explicit bank-reported balance AND its timestamp is newer than (or equal to) the newest
+     * previously recorded balance timestamp. Older SMS messages never overwrite a newer balance.
+     */
+    suspend fun updateAuthoritativeCbeBalanceIfNewer(
+        reportedBalance: Double,
+        smsTimestampMillis: Long
+    ) = withContext(Dispatchers.IO) {
+        if (reportedBalance.isNaN() || reportedBalance.isInfinite() || reportedBalance < 0.0) return@withContext
+        val current = db.userPreferenceDao().getOnce() ?: UserPreferenceEntity()
+        val shouldUpdate = current.latestCbeBalance == null ||
+            smsTimestampMillis >= current.latestCbeBalanceTimestamp
+        if (shouldUpdate) {
+            db.userPreferenceDao().save(
+                current.copy(
+                    latestCbeBalance = reportedBalance,
+                    latestCbeBalanceTimestamp = smsTimestampMillis
+                )
+            )
+        }
+    }
+
+    /**
+     * Synchronizes the persisted authoritative CBE balance from the newest valid CBE SMS already
+     * stored in Room without modifying or deleting any historical transactions.
+     */
+    suspend fun syncAuthoritativeCbeBalanceFromDatabase(clearIfNone: Boolean = false): Double? =
+        withContext(Dispatchers.IO) {
+            val latestTx = db.transactionDao().getLatestCbeBalanceTransaction()
+            val current = db.userPreferenceDao().getOnce() ?: UserPreferenceEntity()
+            if (latestTx != null && latestTx.accountBalanceAfter != null) {
+                val txBal = latestTx.accountBalanceAfter
+                val txTs = latestTx.timestampEpochMillis
+                if (current.latestCbeBalance != txBal || current.latestCbeBalanceTimestamp != txTs) {
+                    db.userPreferenceDao().save(
+                        current.copy(
+                            latestCbeBalance = txBal,
+                            latestCbeBalanceTimestamp = txTs
+                        )
+                    )
+                }
+                txBal
+            } else if (clearIfNone) {
+                if (current.latestCbeBalance != null || current.latestCbeBalanceTimestamp != 0L) {
+                    db.userPreferenceDao().save(
+                        current.copy(latestCbeBalance = null, latestCbeBalanceTimestamp = 0L)
+                    )
+                }
+                null
+            } else {
+                current.latestCbeBalance
+            }
         }
 
     // ---- Transactions & Duplicate Protection ----
@@ -280,6 +336,17 @@ class FinanceRepository(private val db: AppDatabase) {
         val insertedId = db.transactionDao().insert(entity)
         val saved = entity.copy(id = insertedId)
 
+        // Synchronize authoritative CBE account balance ONLY from valid CBE SMS with explicit balance
+        if (source == TransactionSource.CBE_SMS &&
+            status != TransactionStatus.FAILED &&
+            accountBalanceAfter != null
+        ) {
+            updateAuthoritativeCbeBalanceIfNewer(
+                reportedBalance = accountBalanceAfter,
+                smsTimestampMillis = timestampMillis
+            )
+        }
+
         // Update counterparty directory
         if (type == TransactionType.EXPENSE) {
             upsertRecipientStats(cleanCounterparty, amount, timestampMillis)
@@ -382,6 +449,7 @@ class FinanceRepository(private val db: AppDatabase) {
     suspend fun deleteTransaction(id: Long) = withContext(Dispatchers.IO) {
         db.transactionDao().deleteById(id)
         recomputeCounterpartyTotals()
+        syncAuthoritativeCbeBalanceFromDatabase(clearIfNone = true)
     }
 
     suspend fun getTransactionById(id: Long): TransactionEntity? = withContext(Dispatchers.IO) {
@@ -782,6 +850,8 @@ class FinanceRepository(private val db: AppDatabase) {
             put("openingTrackedBalance", prefs.openingTrackedBalance)
             put("smsAutoDetectEnabled", prefs.smsAutoDetectEnabled)
             put("notificationsEnabled", prefs.notificationsEnabled)
+            if (prefs.latestCbeBalance != null) put("latestCbeBalance", prefs.latestCbeBalance)
+            put("latestCbeBalanceTimestamp", prefs.latestCbeBalanceTimestamp)
         })
 
         root.put("incomeCategories", JSONArray().apply {
@@ -944,7 +1014,21 @@ class FinanceRepository(private val db: AppDatabase) {
                         currencyCode = p.optString("currencyCode", cur.currencyCode),
                         openingTrackedBalance = p.optDouble("openingTrackedBalance", cur.openingTrackedBalance),
                         smsAutoDetectEnabled = p.optBoolean("smsAutoDetectEnabled", cur.smsAutoDetectEnabled),
-                        notificationsEnabled = p.optBoolean("notificationsEnabled", cur.notificationsEnabled)
+                        notificationsEnabled = p.optBoolean("notificationsEnabled", cur.notificationsEnabled),
+                        latestCbeBalance = if (p.has("latestCbeBalance") && !p.isNull("latestCbeBalance")) {
+                            p.optDouble("latestCbeBalance")
+                        } else if (replaceExisting) {
+                            null
+                        } else {
+                            cur.latestCbeBalance
+                        },
+                        latestCbeBalanceTimestamp = if (p.has("latestCbeBalanceTimestamp")) {
+                            p.optLong("latestCbeBalanceTimestamp", cur.latestCbeBalanceTimestamp)
+                        } else if (replaceExisting) {
+                            0L
+                        } else {
+                            cur.latestCbeBalanceTimestamp
+                        }
                     )
                 }
             }
@@ -1076,6 +1160,8 @@ class FinanceRepository(private val db: AppDatabase) {
                 }
             }
 
+            syncAuthoritativeCbeBalanceFromDatabase(clearIfNone = replaceExisting)
+
             BackupRestoreSummary(
                 transactionsRestored = txCount,
                 tenantsRestored = tenantCount,
@@ -1088,5 +1174,36 @@ class FinanceRepository(private val db: AppDatabase) {
     companion object {
         fun normalizeKey(raw: String): String =
             raw.trim().lowercase(Locale.US).replace("\\s+".toRegex(), " ")
+
+        /**
+         * Single authoritative source of truth for the current CBE account balance across all
+         * screens (Dashboard, Transaction History, Analytics, and Excel Reports).
+         * Never calculates account balance by summing historical income minus expenses.
+         */
+        fun resolveAuthoritativeCbeBalance(
+            preferences: UserPreferenceEntity,
+            transactions: List<TransactionEntity>
+        ): Double? {
+            val newestCbeTx = transactions
+                .asSequence()
+                .filter {
+                    it.status != TransactionStatus.FAILED &&
+                        it.source == TransactionSource.CBE_SMS &&
+                        it.accountBalanceAfter != null
+                }
+                .maxWithOrNull(compareBy<TransactionEntity> { it.timestampEpochMillis }.thenBy { it.id })
+
+            return when {
+                newestCbeTx != null && preferences.latestCbeBalance != null -> {
+                    if (newestCbeTx.timestampEpochMillis >= preferences.latestCbeBalanceTimestamp) {
+                        newestCbeTx.accountBalanceAfter
+                    } else {
+                        preferences.latestCbeBalance
+                    }
+                }
+                newestCbeTx != null -> newestCbeTx.accountBalanceAfter
+                else -> preferences.latestCbeBalance
+            }
+        }
     }
 }

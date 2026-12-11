@@ -12,6 +12,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AccountBalance
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.CompareArrows
@@ -38,6 +39,7 @@ import com.example.data.db.TransactionEntity
 import com.example.data.db.TransactionStatus
 import com.example.data.db.TransactionType
 import com.example.data.db.UserPreferenceEntity
+import com.example.data.repository.FinanceRepository
 import com.example.domain.AnalyticsEngine
 import com.example.domain.AnalyticsFilter
 import com.example.domain.AnalyticsPeriod
@@ -106,6 +108,9 @@ fun AnalyticsScreen(
         if (compareEnabled) {
             AnalyticsEngine.comparePeriods(transactions, selectedPeriod, comparePeriod, preferences.calendarSystem)
         } else null
+    }
+    val authoritativeCbeBalance = remember(preferences, transactions) {
+        FinanceRepository.resolveAuthoritativeCbeBalance(preferences, transactions)
     }
 
     LazyColumn(
@@ -232,6 +237,14 @@ fun AnalyticsScreen(
         // Core KPIs
         item {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                KpiTile(
+                    label = "CBE Account Balance",
+                    value = authoritativeCbeBalance?.let { formatCurrency(it, preferences.currencyCode) } ?: "—",
+                    accent = ElectricBlueBright,
+                    icon = Icons.Rounded.AccountBalance,
+                    subtitle = "Latest bank-reported balance from CBE SMS",
+                    modifier = Modifier.fillMaxWidth()
+                )
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                     KpiTile(
                         label = "Total Income",

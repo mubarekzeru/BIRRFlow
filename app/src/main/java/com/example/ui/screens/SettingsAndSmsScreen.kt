@@ -497,8 +497,8 @@ fun SettingsScreen(
         // Opening Balance & Currency
         item {
             SectionCard(
-                title = "Opening Tracked Balance & Currency",
-                subtitle = "Opening balance adjusts your Calculated Tracked Balance (kept separate from CBE SMS balance)"
+                title = "Currency & Cash-Flow Reference",
+                subtitle = "Your CBE Account Balance is synced directly from CBE SMS alerts and is never calculated from opening balance or income minus expenses."
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {

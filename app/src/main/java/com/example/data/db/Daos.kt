@@ -22,6 +22,18 @@ interface TransactionDao {
     @Query("SELECT * FROM transactions WHERE status = 'PENDING_REASON' AND type = 'EXPENSE' ORDER BY timestampEpochMillis DESC")
     fun observePendingExpenses(): Flow<List<TransactionEntity>>
 
+    @Query(
+        """
+        SELECT * FROM transactions
+        WHERE status != 'FAILED'
+          AND source = 'CBE_SMS'
+          AND accountBalanceAfter IS NOT NULL
+        ORDER BY timestampEpochMillis DESC, id DESC
+        LIMIT 1
+        """
+    )
+    suspend fun getLatestCbeBalanceTransaction(): TransactionEntity?
+
     @Query("SELECT * FROM transactions WHERE referenceNumber = :ref AND referenceNumber != '' LIMIT 1")
     suspend fun findByReference(ref: String): TransactionEntity?
 

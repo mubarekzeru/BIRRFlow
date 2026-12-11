@@ -7,13 +7,20 @@ import android.app.NotificationManager
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.db.AppDatabase
+import com.example.data.db.CalendarSystem
+import com.example.data.db.ReportType
+import com.example.data.db.TransactionSource
 import com.example.data.db.TransactionStatus
 import com.example.data.db.TransactionSubtype
 import com.example.data.db.TransactionType
 import com.example.data.repository.FinanceRepository
+import com.example.excel.XlsxWorkbookWriter
 import com.example.notification.ExpenseNotificationManager
 import com.example.sms.CbeSmsProcessor
 import com.example.sms.SmsProcessingOutcome
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.util.zip.ZipInputStream
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -328,4 +335,178 @@ class CbeSmsWorkflowRobolectricTest {
         // Total stored rows must still be strictly 3 (Format 1, Format 2, Format 3)
         assertEquals(3, repo.getAllTransactionsOnce().size)
     }
+
+    @Test
+    fun `authoritative balance comes strictly from newest CBE SMS, never income minus expenses, and matches Excel export`() = runTest {
+        repo.ensureDefaultsSeeded()
+
+        // Incoming 2,200.00 ETB -> reported CBE balance 3,795.70
+        val incOutcome = processor.processIncomingSms(
+            sender = "CBE",
+            body = testCase2IncomingSms,
+            receivedTimestampMillis = 1_765_100_000_000L
+        )
+        assertTrue(incOutcome is SmsProcessingOutcome.Recorded)
+        assertEquals(3795.70, repo.getPreferencesOnce().latestCbeBalance ?: -1.0, 0.001)
+
+        // Outgoing 3,000.00 ETB -> reported CBE balance 266.70
+        val outOutcome = processor.processIncomingSms(
+            sender = "CBE",
+            body = testCase1OutgoingSms,
+            receivedTimestampMillis = 1_765_200_000_000L
+        )
+        assertTrue(outOutcome is SmsProcessingOutcome.Recorded)
+
+        // Add large manual income (5,000 ETB) — must NEVER alter authoritative CBE balance
+        repo.recordTransaction(
+            type = TransactionType.INCOME,
+            amount = 5000.00,
+            counterpartyName = "Cash Deposit",
+            timestampMillis = 1_765_300_000_000L,
+            source = TransactionSource.MANUAL,
+            status = TransactionStatus.CONFIRMED
+        )
+
+        val prefs = repo.getPreferencesOnce()
+        val allTx = repo.getAllTransactionsOnce()
+        // Income - Expenses = 7200 - 3000 = 4200, but authoritative CBE balance MUST remain 266.70
+        assertEquals(266.70, prefs.latestCbeBalance ?: -1.0, 0.001)
+        assertEquals(266.70, FinanceRepository.resolveAuthoritativeCbeBalance(prefs, allTx) ?: -1.0, 0.001)
+        assertEquals(3, allTx.size)
+
+        // Excel report Financial Summary must export the exact same authoritative CBE balance (266.70)
+        val baos = ByteArrayOutputStream()
+        XlsxWorkbookWriter.writeReport(
+            outputStream = baos,
+            reportType = ReportType.COMPLETE,
+            calendarSystem = CalendarSystem.GREGORIAN,
+            periodLabel = "All Time",
+            openingTrackedBalance = prefs.openingTrackedBalance,
+            transactions = allTx,
+            tenants = emptyList(),
+            rentalPayments = emptyList(),
+            latestCbeBalance = FinanceRepository.resolveAuthoritativeCbeBalance(prefs, allTx)
+        )
+        var summaryXml = ""
+        ZipInputStream(ByteArrayInputStream(baos.toByteArray())).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                if (entry.name == "xl/worksheets/sheet4.xml") {
+                    summaryXml = zis.readBytes().toString(Charsets.UTF_8)
+                }
+                zis.closeEntry()
+                entry = zis.nextEntry
+            }
+        }
+        assertTrue("Excel summary should include Current CBE Account Balance", summaryXml.contains("Current CBE Account Balance"))
+        assertTrue("Excel summary should contain exact balance 266.70", summaryXml.contains("<v>266.70</v>"))
+    }
+
+    @Test
+    fun `older SMS arriving out of chronological order never overwrites newer CBE balance`() = runTest {
+        repo.ensureDefaultsSeeded()
+
+        // Newer SMS arrives FIRST (t = 2000, balance = 266.70)
+        val newerOutcome = processor.processIncomingSms(
+            sender = "CBE",
+            body = testCase1OutgoingSms,
+            receivedTimestampMillis = 1_765_200_000_000L
+        )
+        assertTrue(newerOutcome is SmsProcessingOutcome.Recorded)
+        assertEquals(266.70, repo.getPreferencesOnce().latestCbeBalance ?: -1.0, 0.001)
+
+        // Older SMS arrives SECOND (t = 1000, balance = 3,795.70)
+        val olderOutcome = processor.processIncomingSms(
+            sender = "CBE",
+            body = testCase2IncomingSms,
+            receivedTimestampMillis = 1_765_100_000_000L
+        )
+        assertTrue(olderOutcome is SmsProcessingOutcome.Recorded)
+
+        // Both historical transactions are saved, and authoritative balance MUST stay 266.70
+        val allTx = repo.getAllTransactionsOnce()
+        val prefs = repo.getPreferencesOnce()
+        assertEquals(2, allTx.size)
+        assertEquals(266.70, prefs.latestCbeBalance ?: -1.0, 0.001)
+        assertEquals(1_765_200_000_000L, prefs.latestCbeBalanceTimestamp)
+        assertEquals(266.70, FinanceRepository.resolveAuthoritativeCbeBalance(prefs, allTx) ?: -1.0, 0.001)
+    }
+
+    @Test
+    fun `duplicate SMS does not change authoritative balance or create duplicate rows`() = runTest {
+        repo.ensureDefaultsSeeded()
+
+        processor.processIncomingSms("CBE", testCase1OutgoingSms, 1_765_100_000_000L)
+        processor.processIncomingSms("CBE", testCase2IncomingSms, 1_765_200_000_000L)
+        assertEquals(3795.70, repo.getPreferencesOnce().latestCbeBalance ?: -1.0, 0.001)
+
+        // Re-deliver the older outgoing SMS with a newer delivery timestamp — duplicate detection must skip it
+        val dup = processor.processIncomingSms(
+            sender = "CBE",
+            body = testCase1OutgoingSms.replace(". ", ".\n"),
+            receivedTimestampMillis = 1_765_300_000_000L
+        )
+        assertTrue("Expected DuplicateSkipped, got $dup", dup is SmsProcessingOutcome.DuplicateSkipped)
+
+        val prefs = repo.getPreferencesOnce()
+        val allTx = repo.getAllTransactionsOnce()
+        assertEquals(2, allTx.size)
+        assertEquals(3795.70, prefs.latestCbeBalance ?: -1.0, 0.001)
+        assertEquals(3795.70, FinanceRepository.resolveAuthoritativeCbeBalance(prefs, allTx) ?: -1.0, 0.001)
+    }
+
+    @Test
+    fun `sms without explicit balance records transaction but never replaces last known balance`() = runTest {
+        repo.ensureDefaultsSeeded()
+
+        // Known balance 266.70 at t = 1000
+        processor.processIncomingSms("CBE", testCase1OutgoingSms, 1_765_100_000_000L)
+        assertEquals(266.70, repo.getPreferencesOnce().latestCbeBalance ?: -1.0, 0.001)
+
+        // Newer CBE SMS at t = 2000 containing an amount (ETB 150.00) but NO balance phrase
+        val noBalanceSms =
+            "Dear Mubarek Zeru You have successfully transferred ETB 150.00 from account 1********6587 to account 1********1668 (Medina Humed Mohammed). Thanks for Banking with CBE."
+        val noBalOutcome = processor.processIncomingSms(
+            sender = "CBE",
+            body = noBalanceSms,
+            receivedTimestampMillis = 1_765_200_000_000L
+        )
+        assertTrue("Expected Recorded, got $noBalOutcome", noBalOutcome is SmsProcessingOutcome.Recorded)
+        val savedNoBal = (noBalOutcome as SmsProcessingOutcome.Recorded).transaction
+        assertNull(savedNoBal.accountBalanceAfter)
+
+        // Last known authoritative balance MUST remain 266.70 (never 150.00, 116.70, or null)
+        val prefs = repo.getPreferencesOnce()
+        val allTx = repo.getAllTransactionsOnce()
+        assertEquals(2, allTx.size)
+        assertEquals(266.70, prefs.latestCbeBalance ?: -1.0, 0.001)
+        assertEquals(266.70, FinanceRepository.resolveAuthoritativeCbeBalance(prefs, allTx) ?: -1.0, 0.001)
+    }
+
+    @Test
+    fun `database reconciliation restores and persists newest CBE balance across app restarts without altering history`() = runTest {
+        repo.ensureDefaultsSeeded()
+
+        val latestSms =
+            "Dear Mubarek Zeru A debit transaction of ETB 50.00 has occurred on your account 1********6587. Service charge of ETB 0.00 and VAT(15%) of ETB 0.00 and Disaster Recovery(5%) of ETB 0.00 with total of ETB 50.00. Your current balance is ETB 296.70. Thanks for Banking with CBE."
+        processor.processIncomingSms("CBE", testCase2IncomingSms, 1_765_100_000_000L) // bal 3795.70
+        processor.processIncomingSms("CBE", testCase1OutgoingSms, 1_765_200_000_000L) // bal 266.70
+        processor.processIncomingSms("CBE", latestSms, 1_765_300_000_000L)            // bal 296.70
+
+        // Simulate stale/empty preference state prior to fix
+        repo.updatePreferences { it.copy(latestCbeBalance = null, latestCbeBalanceTimestamp = 0L) }
+        assertNull(repo.getPreferencesOnce().latestCbeBalance)
+
+        // Simulate fresh app restart with new repository instance calling ensureDefaultsSeeded()
+        val restartedRepo = FinanceRepository(db)
+        restartedRepo.ensureDefaultsSeeded()
+
+        val restoredPrefs = restartedRepo.getPreferencesOnce()
+        val allTx = restartedRepo.getAllTransactionsOnce()
+        assertEquals(3, allTx.size)
+        assertEquals(296.70, restoredPrefs.latestCbeBalance ?: -1.0, 0.001)
+        assertEquals(1_765_300_000_000L, restoredPrefs.latestCbeBalanceTimestamp)
+        assertEquals(296.70, FinanceRepository.resolveAuthoritativeCbeBalance(restoredPrefs, allTx) ?: -1.0, 0.001)
+    }
 }
+

@@ -20,6 +20,7 @@ import com.example.data.db.TransactionSource
 import com.example.data.db.TransactionStatus
 import com.example.data.db.TransactionType
 import com.example.data.db.UserPreferenceEntity
+import com.example.data.repository.FinanceRepository
 import com.example.data.repository.SaveTransactionResult
 import com.example.data.repository.SuggestedReason
 import com.example.domain.AnalyticsEngine
@@ -425,6 +426,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val allTenants = repository.getAllTenantsOnce()
                 val allRentals = repository.getAllRentalPaymentsOnce()
                 val prefs = repository.getPreferencesOnce()
+                val authoritativeCbeBalance = FinanceRepository.resolveAuthoritativeCbeBalance(prefs, allTx)
 
                 val reportsDir = File(app.filesDir, "reports").apply { mkdirs() }
                 val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
@@ -441,7 +443,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             openingTrackedBalance = prefs.openingTrackedBalance,
                             transactions = scopedTx,
                             tenants = allTenants,
-                            rentalPayments = allRentals
+                            rentalPayments = allRentals,
+                            latestCbeBalance = authoritativeCbeBalance
                         )
                     }
                 }
