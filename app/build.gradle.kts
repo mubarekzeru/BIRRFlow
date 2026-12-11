@@ -1,4 +1,6 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.io.File
+import java.util.Base64
 
 plugins {
   alias(libs.plugins.android.application)
@@ -153,3 +155,66 @@ dependencies {
   "ksp"(libs.androidx.room.compiler)
   // "ksp"(libs.moshi.kotlin.codegen)
 }
+
+// Ensures clean CI runners (e.g., GitHub Actions) have debug.keystore ready before debug signing
+// without requiring manually uploaded keystores/secrets and without altering signingConfigs.
+abstract class EnsureDebugKeystoreTask : DefaultTask() {
+  @get:org.gradle.api.tasks.Internal
+  abstract val keystorePath: Property<String>
+
+  @get:org.gradle.api.tasks.Internal
+  abstract val base64Path: Property<String>
+
+  @org.gradle.api.tasks.TaskAction
+  fun ensureKeystore() {
+    val keystoreFile = File(keystorePath.get())
+    if (keystoreFile.exists() && keystoreFile.length() > 0L) {
+      return
+    }
+    val base64File = File(base64Path.get())
+    if (base64File.exists() && base64File.length() > 0L) {
+      val decoded = Base64.getMimeDecoder().decode(base64File.readBytes())
+      keystoreFile.writeBytes(decoded)
+      return
+    }
+    val javaHome = System.getProperty("java.home").orEmpty()
+    val keytoolCandidate = File(javaHome, "bin/keytool")
+    val keytoolExecutable = if (keytoolCandidate.exists()) keytoolCandidate.absolutePath else "keytool"
+    val process = ProcessBuilder(
+      keytoolExecutable,
+      "-genkeypair",
+      "-noprompt",
+      "-keystore", keystoreFile.absolutePath,
+      "-storepass", "android",
+      "-alias", "androiddebugkey",
+      "-keypass", "android",
+      "-keyalg", "RSA",
+      "-keysize", "2048",
+      "-validity", "10000",
+      "-dname", "CN=Android Debug,O=Android,C=US"
+    ).redirectErrorStream(true).start()
+    val output = process.inputStream.bufferedReader().readText()
+    val exitCode = process.waitFor()
+    if (exitCode != 0 || !keystoreFile.exists()) {
+      throw org.gradle.api.GradleException(
+        "Failed to generate debug.keystore automatically (exit $exitCode): $output"
+      )
+    }
+  }
+}
+
+val ensureDebugKeystore by tasks.registering(EnsureDebugKeystoreTask::class) {
+  group = "verification"
+  description = "Ensures root debug.keystore exists for debug builds on clean CI runners."
+  keystorePath.set(rootProject.file("debug.keystore").absolutePath)
+  base64Path.set(rootProject.file("debug.keystore.base64").absolutePath)
+}
+
+tasks.matching {
+  it.name == "validateSigningDebug" ||
+    it.name == "writeDebugSigningConfigVersions" ||
+    it.name == "packageDebug"
+}.configureEach {
+  dependsOn(ensureDebugKeystore)
+}
+
