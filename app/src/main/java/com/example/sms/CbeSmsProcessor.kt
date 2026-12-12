@@ -27,7 +27,9 @@ data class SmsInboxScanSummary(
     val importedCount: Int,
     val duplicateCount: Int,
     val failedIgnoredCount: Int,
-    val permissionGranted: Boolean
+    val permissionGranted: Boolean,
+    val discoveredInstitutions: List<String> = emptyList(),
+    val incremental: Boolean = false
 )
 
 class CbeSmsProcessor(
@@ -42,22 +44,28 @@ class CbeSmsProcessor(
         requireCbeSender: Boolean = false,
         showNotificationForOutgoing: Boolean = true
     ): SmsProcessingOutcome = withContext(Dispatchers.IO) {
-        val parsed = CbeSmsParser.parse(
+        val parsed = SmsInstitutionDetector.parseOrDiscover(
             sender = sender,
             body = body,
             receivedTimestampMillis = receivedTimestampMillis,
-            requireCbeSender = requireCbeSender
+            requireKnownSender = requireCbeSender
         )
 
         when (parsed) {
-            is ParsedSmsResult.Unrecognized -> SmsProcessingOutcome.Unrecognized(parsed.reason)
-            is ParsedSmsResult.FailedTransaction -> SmsProcessingOutcome.FailedIgnored(parsed.reason)
-            is ParsedSmsResult.Success -> {
-                val tx = parsed.transaction
+            is MultiBankParseResult.Unrecognized -> SmsProcessingOutcome.Unrecognized(parsed.reason)
+            is MultiBankParseResult.FailedTransaction -> SmsProcessingOutcome.FailedIgnored(parsed.reason)
+            is MultiBankParseResult.Success -> {
+                val multi = parsed.result
+                val tx = multi.parsed
                 val initialStatus = if (tx.type == TransactionType.EXPENSE) {
                     TransactionStatus.PENDING_REASON
                 } else {
                     TransactionStatus.CONFIRMED
+                }
+                val sourceTag = if (multi.institutionId == "cbe") {
+                    TransactionSource.CBE_SMS
+                } else {
+                    TransactionSource.BANK_SMS
                 }
 
                 val saveResult = repository.recordTransaction(
@@ -71,7 +79,7 @@ class CbeSmsProcessor(
                     subcategoryId = null,
                     reasonText = "",
                     notes = "",
-                    source = TransactionSource.CBE_SMS,
+                    source = sourceTag,
                     smsSender = tx.smsSender,
                     smsHash = tx.smsHash,
                     status = initialStatus,
@@ -85,7 +93,9 @@ class CbeSmsProcessor(
                     destinationAccount = tx.destinationAccount,
                     bankName = tx.bank,
                     debugSmsRedacted = tx.redactedSmsForDebug,
-                    transactionSubtype = tx.transactionSubtype
+                    transactionSubtype = tx.transactionSubtype,
+                    institutionId = multi.institutionId,
+                    currency = multi.currency
                 )
 
                 when (saveResult) {
@@ -93,7 +103,10 @@ class CbeSmsProcessor(
                     is SaveTransactionResult.IgnoredFailed -> SmsProcessingOutcome.FailedIgnored(saveResult.message)
                     is SaveTransactionResult.Inserted -> {
                         val savedTx = saveResult.transaction
-                        if (showNotificationForOutgoing && savedTx.type == TransactionType.EXPENSE) {
+                        if (showNotificationForOutgoing &&
+                            savedTx.type == TransactionType.EXPENSE &&
+                            !savedTx.isInternalTransfer
+                        ) {
                             val prefs = repository.getPreferencesOnce()
                             if (prefs.notificationsEnabled) {
                                 val lookupKey = savedTx.counterpartyName.ifBlank { savedTx.displayCounterpartyName }
@@ -114,10 +127,19 @@ class CbeSmsProcessor(
     }
 
     /**
-     * Scans the device SMS inbox for CBE transaction alerts when READ_SMS has been explicitly granted.
-     * Safely returns permissionGranted=false without crashing if permission is denied or unavailable.
+     * Scans the device SMS inbox locally to automatically discover Ethiopian banks & digital
+     * wallets and import their transactions when READ_SMS has been granted.
+     *
+     * Performance optimization:
+     * - When [forceFullScan] is false and a previous sync timestamp exists, performs an incremental
+     *   query (`date > lastSmsSyncMillis - 60s`) so the app never repeatedly scans the entire inbox.
+     * - Caps total inspected rows so large personal inboxes stay fast and responsive.
+     * - Safely returns `permissionGranted = false` without crashing if permission is denied.
      */
-    suspend fun scanSmsInbox(limit: Int = 250): SmsInboxScanSummary = withContext(Dispatchers.IO) {
+    suspend fun scanSmsInbox(
+        limit: Int = 500,
+        forceFullScan: Boolean = false
+    ): SmsInboxScanSummary = withContext(Dispatchers.IO) {
         val granted = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.READ_SMS
@@ -126,10 +148,22 @@ class CbeSmsProcessor(
             return@withContext SmsInboxScanSummary(0, 0, 0, 0, permissionGranted = false)
         }
 
+        val prefs = repository.getPreferencesOnce()
+        val isIncremental = !forceFullScan && prefs.lastSmsSyncMillis > 0L
+        val sinceMillis = if (isIncremental) {
+            (prefs.lastSmsSyncMillis - 60_000L).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val maxRowsToInspect = if (isIncremental) 300 else 1500
+        val existingInstitutionIds = repository.getAllAccountsOnce().map { it.institutionId }.toSet()
+
+        var inspectedRows = 0
         var scanned = 0
         var imported = 0
         var duplicates = 0
         var failedIgnored = 0
+        var newestSmsTimestamp = prefs.lastSmsSyncMillis
 
         try {
             val projection = arrayOf(
@@ -137,22 +171,29 @@ class CbeSmsProcessor(
                 Telephony.Sms.BODY,
                 Telephony.Sms.DATE
             )
+            val selection = if (isIncremental) "${Telephony.Sms.DATE} > ?" else null
+            val selectionArgs = if (isIncremental) arrayOf(sinceMillis.toString()) else null
+
             context.contentResolver.query(
                 Telephony.Sms.Inbox.CONTENT_URI,
                 projection,
-                null,
-                null,
+                selection,
+                selectionArgs,
                 "${Telephony.Sms.DATE} DESC"
             )?.use { cursor ->
                 val addrIdx = cursor.getColumnIndexOrThrow(Telephony.Sms.ADDRESS)
                 val bodyIdx = cursor.getColumnIndexOrThrow(Telephony.Sms.BODY)
                 val dateIdx = cursor.getColumnIndexOrThrow(Telephony.Sms.DATE)
 
-                while (cursor.moveToNext() && scanned < limit) {
+                while (cursor.moveToNext() && scanned < limit && inspectedRows < maxRowsToInspect) {
+                    inspectedRows++
                     val sender = cursor.getString(addrIdx).orEmpty()
                     val body = cursor.getString(bodyIdx).orEmpty()
                     val dateMillis = cursor.getLong(dateIdx)
-                    if (!CbeSmsParser.isLikelyCbeSender(sender) && !CbeSmsParser.containsCbeBankIdentifier(body)) {
+                    if (dateMillis > newestSmsTimestamp) {
+                        newestSmsTimestamp = dateMillis
+                    }
+                    if (!SmsInstitutionDetector.isLikelyFinancialTransactionSms(sender, body)) {
                         continue
                     }
                     scanned++
@@ -162,7 +203,7 @@ class CbeSmsProcessor(
                             body = body,
                             receivedTimestampMillis = dateMillis,
                             requireCbeSender = true,
-                            showNotificationForOutgoing = false // Batch scan stays quiet; pending items appear in Dashboard
+                            showNotificationForOutgoing = false // Batch discovery stays quiet; pending items appear in Dashboard
                         )
                     ) {
                         is SmsProcessingOutcome.Recorded -> imported++
@@ -173,19 +214,27 @@ class CbeSmsProcessor(
                 }
             }
             repository.syncAuthoritativeCbeBalanceFromDatabase()
-            repository.updatePreferences { it.copy(lastSmsSyncMillis = System.currentTimeMillis()) }
+            val syncWatermark = maxOf(newestSmsTimestamp, System.currentTimeMillis())
+            repository.updatePreferences { it.copy(lastSmsSyncMillis = syncWatermark) }
         } catch (_: SecurityException) {
             return@withContext SmsInboxScanSummary(0, 0, 0, 0, permissionGranted = false)
         } catch (_: Exception) {
             // Safely ignore malformed provider responses without logging financial details
         }
 
+        val discovered = repository.getAllAccountsOnce()
+            .filter { it.institutionId !in existingInstitutionIds }
+            .map { it.institutionName }
+            .distinct()
+
         SmsInboxScanSummary(
             scannedCount = scanned,
             importedCount = imported,
             duplicateCount = duplicates,
             failedIgnoredCount = failedIgnored,
-            permissionGranted = true
+            permissionGranted = true,
+            discoveredInstitutions = discovered,
+            incremental = isIncremental
         )
     }
 }

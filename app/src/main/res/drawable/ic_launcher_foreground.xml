@@ -3,6 +3,6 @@
     <item
         android:width="66dp"
         android:height="66dp"
-        android:drawable="@drawable/cbe_tracker_icon_fg"
+        android:drawable="@drawable/birrflow_launcher_fg_1797019582643"
         android:gravity="center" />
 </layer-list>

@@ -17,8 +17,56 @@ object TransactionSubtype {
 
 object TransactionSource {
     const val CBE_SMS = "CBE_SMS"
+    const val BANK_SMS = "BANK_SMS"
     const val MANUAL = "MANUAL"
     const val EXCEL_IMPORT = "EXCEL_IMPORT"
+
+    fun isSmsSource(source: String): Boolean = source == CBE_SMS || source == BANK_SMS
+}
+
+object BalanceSource {
+    const val BANK_REPORTED = "BANK_REPORTED"
+    const val SMS_DERIVED = "SMS_DERIVED"
+    const val API_SYNCED = "API_SYNCED"
+    const val MANUAL = "MANUAL"
+    const val ESTIMATED = "ESTIMATED"
+    const val UNKNOWN = "UNKNOWN"
+
+    fun displayLabel(source: String): String = when (source) {
+        BANK_REPORTED -> "Bank-Reported"
+        SMS_DERIVED -> "SMS-Derived"
+        API_SYNCED -> "API-Synced"
+        MANUAL -> "Manual Balance"
+        ESTIMATED -> "Estimated"
+        else -> "Not Synced"
+    }
+}
+
+object AccountStatus {
+    const val ACTIVE = "ACTIVE"
+    const val HIDDEN = "HIDDEN"
+    const val ARCHIVED = "ARCHIVED"
+}
+
+object AccountType {
+    const val SAVINGS = "SAVINGS"
+    const val CHECKING = "CHECKING"
+    const val CURRENT = "CURRENT"
+    const val MOBILE_WALLET = "MOBILE_WALLET"
+    const val INTEREST_FREE = "INTEREST_FREE"
+    const val BUSINESS = "BUSINESS"
+
+    val ALL = listOf(SAVINGS, CHECKING, CURRENT, MOBILE_WALLET, INTEREST_FREE, BUSINESS)
+
+    fun displayLabel(type: String): String = when (type) {
+        SAVINGS -> "Savings Account"
+        CHECKING -> "Checking Account"
+        CURRENT -> "Current Account"
+        MOBILE_WALLET -> "Digital Wallet"
+        INTEREST_FREE -> "Interest-Free Account"
+        BUSINESS -> "Business Account"
+        else -> type
+    }
 }
 
 object TransactionStatus {
@@ -140,7 +188,9 @@ object DefaultFinanceCatalog {
         Index(value = ["referenceNumber"]),
         Index(value = ["smsHash"]),
         Index(value = ["status"]),
-        Index(value = ["categoryId"])
+        Index(value = ["categoryId"]),
+        Index(value = ["accountId"]),
+        Index(value = ["institutionId"])
     ]
 )
 data class TransactionEntity(
@@ -178,17 +228,57 @@ data class TransactionEntity(
     val debugSmsRedacted: String = "",
     val status: String = TransactionStatus.CONFIRMED,
     val isRentalRelated: Boolean = false,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val accountId: Long? = null,
+    val institutionId: String = "cbe",
+    val currency: String = "ETB",
+    val isInternalTransfer: Boolean = false,
+    val linkedTransferId: Long? = null
 ) {
     val displayCounterpartyName: String
         get() = counterpartyName.trim().ifEmpty {
+            val instLabel = bankName.trim().ifEmpty { "Bank" }
             when {
                 type == TransactionType.EXPENSE && transactionSubtype == TransactionSubtype.DEBIT ->
-                    "CBE Debit Transaction"
-                type == TransactionType.EXPENSE -> "CBE Outgoing Transfer"
-                else -> "CBE Incoming Transfer"
+                    "$instLabel Debit Transaction"
+                type == TransactionType.EXPENSE -> "$instLabel Outgoing Transfer"
+                else -> "$instLabel Incoming Transfer"
             }
         }
+}
+
+// 1b. Multi-Bank & Digital Wallet Accounts
+@Entity(
+    tableName = "accounts",
+    indices = [
+        Index(value = ["institutionId"]),
+        Index(value = ["institutionKind"]),
+        Index(value = ["accountStatus"])
+    ]
+)
+data class AccountEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val institutionId: String,
+    val institutionName: String,
+    val institutionKind: String = "BANK", // BANK or WALLET
+    val nickname: String,
+    val accountType: String = AccountType.SAVINGS,
+    val maskedAccountNumber: String = "",
+    val currentBalance: Double? = null,
+    val currency: String = "ETB",
+    val balanceSource: String = BalanceSource.MANUAL,
+    val lastSyncedAt: Long = 0L,
+    val accountStatus: String = AccountStatus.ACTIVE,
+    val includeInTotal: Boolean = true,
+    val isPrimary: Boolean = false,
+    val openingBalance: Double = 0.0,
+    val createdAt: Long = System.currentTimeMillis()
+) {
+    val displayLabel: String
+        get() = nickname.trim().ifEmpty { institutionName }
+
+    val displayName: String
+        get() = displayLabel
 }
 
 // 2. Income Categories
@@ -363,7 +453,7 @@ data class ReportRecordEntity(
 @Entity(tableName = "user_preferences")
 data class UserPreferenceEntity(
     @PrimaryKey val id: Int = 1,
-    val themeMode: String = ThemeMode.DARK,
+    val themeMode: String = ThemeMode.SYSTEM,
     val calendarSystem: String = CalendarSystem.ETHIOPIAN,
     val language: String = AppLanguage.BILINGUAL,
     val currencyCode: String = "ETB",

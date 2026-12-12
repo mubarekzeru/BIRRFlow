@@ -26,13 +26,53 @@ interface TransactionDao {
         """
         SELECT * FROM transactions
         WHERE status != 'FAILED'
-          AND source = 'CBE_SMS'
+          AND (source = 'CBE_SMS' OR (source = 'BANK_SMS' AND institutionId = 'cbe'))
           AND accountBalanceAfter IS NOT NULL
         ORDER BY timestampEpochMillis DESC, id DESC
         LIMIT 1
         """
     )
     suspend fun getLatestCbeBalanceTransaction(): TransactionEntity?
+
+    @Query(
+        """
+        SELECT * FROM transactions
+        WHERE status != 'FAILED'
+          AND (source = 'CBE_SMS' OR source = 'BANK_SMS')
+          AND accountId = :accountId
+          AND accountBalanceAfter IS NOT NULL
+        ORDER BY timestampEpochMillis DESC, id DESC
+        LIMIT 1
+        """
+    )
+    suspend fun getLatestSmsBalanceForAccount(accountId: Long): TransactionEntity?
+
+    @Query("UPDATE transactions SET accountId = NULL WHERE accountId = :accountId")
+    suspend fun unlinkAccountFromTransactions(accountId: Long)
+
+    @Query("UPDATE transactions SET isInternalTransfer = :isInternal, linkedTransferId = :linkedId WHERE id = :txId")
+    suspend fun setInternalTransferLink(txId: Long, isInternal: Boolean, linkedId: Long?)
+
+    @Query(
+        """
+        SELECT * FROM transactions
+        WHERE status != 'FAILED'
+          AND id != :excludeId
+          AND type = :oppositeType
+          AND currency = :currency
+          AND isInternalTransfer = 0
+          AND ABS(timestampEpochMillis - :timestampMillis) <= :windowMillis
+        ORDER BY ABS(timestampEpochMillis - :timestampMillis) ASC
+        LIMIT 15
+        """
+    )
+    suspend fun findPotentialTransferCounterparts(
+        excludeId: Long,
+        oppositeType: String,
+        currency: String,
+        timestampMillis: Long,
+        windowMillis: Long
+    ): List<TransactionEntity>
 
     @Query("SELECT * FROM transactions WHERE referenceNumber = :ref AND referenceNumber != '' LIMIT 1")
     suspend fun findByReference(ref: String): TransactionEntity?
@@ -333,3 +373,53 @@ interface UserPreferenceDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun save(entity: UserPreferenceEntity)
 }
+
+@Dao
+interface AccountDao {
+    @Query(
+        """
+        SELECT * FROM accounts
+        ORDER BY isPrimary DESC,
+                 CASE accountStatus WHEN 'ACTIVE' THEN 0 WHEN 'HIDDEN' THEN 1 ELSE 2 END ASC,
+                 institutionName ASC,
+                 id ASC
+        """
+    )
+    fun observeAll(): Flow<List<AccountEntity>>
+
+    @Query(
+        """
+        SELECT * FROM accounts
+        ORDER BY isPrimary DESC,
+                 CASE accountStatus WHEN 'ACTIVE' THEN 0 WHEN 'HIDDEN' THEN 1 ELSE 2 END ASC,
+                 institutionName ASC,
+                 id ASC
+        """
+    )
+    suspend fun getAllOnce(): List<AccountEntity>
+
+    @Query("SELECT * FROM accounts WHERE id = :id LIMIT 1")
+    suspend fun getById(id: Long): AccountEntity?
+
+    @Query("SELECT * FROM accounts WHERE institutionId = :institutionId ORDER BY isPrimary DESC, id ASC")
+    suspend fun getByInstitution(institutionId: String): List<AccountEntity>
+
+    @Query("SELECT * FROM accounts WHERE institutionId = :institutionId AND maskedAccountNumber = :masked LIMIT 1")
+    suspend fun findByInstitutionAndMask(institutionId: String, masked: String): AccountEntity?
+
+    @Query("UPDATE accounts SET isPrimary = 0")
+    suspend fun clearPrimaryFlags()
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(entity: AccountEntity): Long
+
+    @Update
+    suspend fun update(entity: AccountEntity)
+
+    @Query("DELETE FROM accounts WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM accounts")
+    suspend fun deleteAll()
+}
+

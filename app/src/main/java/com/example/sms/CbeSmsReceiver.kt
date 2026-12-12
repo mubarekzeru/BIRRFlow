@@ -46,7 +46,7 @@ class CbeSmsReceiver : BroadcastReceiver() {
                 for ((sender, content) in grouped) {
                     val fullBody = content.first.toString()
                     val ts = content.second
-                    if (CbeSmsParser.isLikelyCbeSender(sender) || CbeSmsParser.containsCbeBankIdentifier(fullBody)) {
+                    if (SmsInstitutionDetector.isLikelyFinancialTransactionSms(sender, fullBody)) {
                         app.smsProcessor.processIncomingSms(
                             sender = sender,
                             body = fullBody,

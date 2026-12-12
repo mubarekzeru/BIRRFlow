@@ -5,6 +5,8 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.CbeMoneyTrackerApp
+import com.example.data.catalog.EthiopianInstitutionDirectory
+import com.example.data.db.AccountEntity
 import com.example.data.db.CalendarSystem
 import com.example.data.db.ExpenseCategoryEntity
 import com.example.data.db.ExpenseSubcategoryEntity
@@ -25,15 +27,19 @@ import com.example.data.repository.SaveTransactionResult
 import com.example.data.repository.SuggestedReason
 import com.example.domain.AnalyticsEngine
 import com.example.domain.AnalyticsPeriod
+import com.example.domain.PortfolioCalculator
+import com.example.domain.PortfolioSummary
 import com.example.excel.WorkbookImportPreview
 import com.example.excel.XlsxWorkbookImporter
 import com.example.excel.XlsxWorkbookWriter
+import com.example.sms.SmsInboxScanSummary
 import com.example.sms.SmsProcessingOutcome
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -48,6 +54,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val repository = app.repository
     private val smsProcessor = app.smsProcessor
     private val notificationManager = app.notificationManager
+
+    val accounts: StateFlow<List<AccountEntity>> = repository.accounts
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val transactions: StateFlow<List<TransactionEntity>> = repository.transactions
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -84,6 +93,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val preferences: StateFlow<UserPreferenceEntity> = repository.preferences
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserPreferenceEntity())
+
+    val portfolioSummary: StateFlow<PortfolioSummary> = combine(
+        repository.accounts,
+        repository.transactions,
+        repository.preferences
+    ) { accts, txs, prefs ->
+        PortfolioCalculator.calculate(accts, txs, prefs)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PortfolioSummary())
 
     private val _statusBanner = MutableStateFlow<String?>(null)
     val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
@@ -156,6 +173,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // ---- Multi-Bank & Wallet Account Management ----
+
+    fun saveAccount(account: AccountEntity) = viewModelScope.launch {
+        repository.saveAccount(account)
+        _statusBanner.value = "Saved ${account.institutionName} (${account.displayName})"
+    }
+
+    fun updateManualAccountBalance(accountId: Long, newBalance: Double, currency: String) = viewModelScope.launch {
+        if (repository.updateManualAccountBalance(accountId, newBalance, currency)) {
+            _statusBanner.value = "Account balance updated manually"
+        }
+    }
+
+    fun setAccountIncludedInTotal(accountId: Long, include: Boolean) = viewModelScope.launch {
+        repository.setAccountIncludedInTotal(accountId, include)
+    }
+
+    fun setAccountStatus(accountId: Long, status: String) = viewModelScope.launch {
+        repository.setAccountStatus(accountId, status)
+    }
+
+    fun setPrimaryAccount(accountId: Long) = viewModelScope.launch {
+        repository.setPrimaryAccount(accountId)
+        _statusBanner.value = "Primary account updated"
+    }
+
+    fun deleteAccountKeepingTransactions(accountId: Long) = viewModelScope.launch {
+        repository.deleteAccountKeepingTransactions(accountId)
+        _statusBanner.value = "Account removed (transaction history preserved)"
+    }
+
     // ---- Transactions CRUD ----
 
     fun addManualTransaction(
@@ -166,14 +214,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         subcategoryId: Long?,
         reason: String,
         notes: String,
-        reference: String
+        reference: String,
+        accountId: Long? = null,
+        isInternalTransfer: Boolean = false
     ) {
         viewModelScope.launch {
-            val status = if (type == TransactionType.EXPENSE && categoryId == null) {
+            val status = if (type == TransactionType.EXPENSE && categoryId == null && !isInternalTransfer) {
                 TransactionStatus.PENDING_REASON
             } else {
                 TransactionStatus.CONFIRMED
             }
+            val acct = accountId?.let { id -> accounts.value.firstOrNull { it.id == id } }
+            val instId = acct?.institutionId ?: "cbe"
+            val bankName = acct?.let {
+                EthiopianInstitutionDirectory.findById(it.institutionId)?.shortName ?: it.institutionName
+            } ?: "Manual"
+            val currency = acct?.currency ?: preferences.value.currencyCode
+
             when (
                 val res = repository.recordTransaction(
                     type = type,
@@ -186,10 +243,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     reasonText = reason,
                     notes = notes,
                     source = TransactionSource.MANUAL,
-                    status = status
+                    status = status,
+                    bankName = bankName,
+                    accountId = accountId,
+                    institutionId = instId,
+                    currency = currency,
+                    isInternalTransfer = isInternalTransfer
                 )
             ) {
-                is SaveTransactionResult.Inserted -> _statusBanner.value = "Recorded ${res.transaction.counterpartyName}"
+                is SaveTransactionResult.Inserted -> _statusBanner.value = "Recorded ${res.transaction.displayCounterpartyName}"
                 is SaveTransactionResult.Duplicate -> _statusBanner.value = res.reason
                 is SaveTransactionResult.IgnoredFailed -> _statusBanner.value = res.message
             }
@@ -205,7 +267,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         subcategoryId: Long?,
         reason: String,
         notes: String,
-        reference: String
+        reference: String,
+        accountId: Long? = existing.accountId,
+        isInternalTransfer: Boolean = existing.isInternalTransfer
     ) {
         viewModelScope.launch {
             val catName = if (type == TransactionType.EXPENSE) {
@@ -216,6 +280,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val subName = if (type == TransactionType.EXPENSE) {
                 expenseSubcategories.value.firstOrNull { it.id == subcategoryId }?.name ?: ""
             } else ""
+            val acct = accountId?.let { id -> accounts.value.firstOrNull { it.id == id } }
 
             repository.updateTransaction(
                 existing.copy(
@@ -229,7 +294,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     reasonText = reason,
                     notes = notes,
                     referenceNumber = reference,
-                    status = if (type == TransactionType.EXPENSE && categoryId == null) {
+                    accountId = accountId,
+                    institutionId = acct?.institutionId ?: existing.institutionId,
+                    bankName = acct?.let {
+                        EthiopianInstitutionDirectory.findById(it.institutionId)?.shortName ?: it.institutionName
+                    } ?: existing.bankName,
+                    currency = acct?.currency ?: existing.currency,
+                    isInternalTransfer = isInternalTransfer,
+                    status = if (type == TransactionType.EXPENSE && categoryId == null && !isInternalTransfer) {
                         TransactionStatus.PENDING_REASON
                     } else {
                         TransactionStatus.CONFIRMED
@@ -247,13 +319,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // ---- SMS Manual Import, Sample Testing & Inbox Scan ----
+    // ---- SMS Manual Import & Multi-Bank Inbox Scan ----
 
     fun processManualSms(sender: String, body: String, triggerNotification: Boolean = true) {
         viewModelScope.launch {
             when (
                 val outcome = smsProcessor.processIncomingSms(
-                    sender = sender.ifBlank { "CBE" },
+                    sender = sender.trim(),
                     body = body,
                     receivedTimestampMillis = System.currentTimeMillis(),
                     requireCbeSender = false,
@@ -263,14 +335,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 is SmsProcessingOutcome.Recorded -> {
                     val tx = outcome.transaction
                     _statusBanner.value = when {
+                        tx.isInternalTransfer ->
+                            "Detected internal transfer (${tx.amount} ${tx.currency}) across your accounts."
                         tx.type == TransactionType.EXPENSE && tx.counterpartyName.isBlank() ->
-                            "Detected ${tx.displayCounterpartyName} (${tx.amount} ETB). Select reason!"
+                            "Detected ${tx.displayCounterpartyName} (${tx.amount} ${tx.currency}). Select reason!"
                         tx.type == TransactionType.EXPENSE ->
-                            "Detected outgoing ${tx.amount} ETB to ${tx.counterpartyName}. Select reason!"
+                            "Detected ${tx.bankName} outgoing ${tx.amount} ${tx.currency} to ${tx.counterpartyName}."
                         else ->
-                            "Detected incoming ${tx.amount} ETB from ${tx.displayCounterpartyName}."
+                            "Detected ${tx.bankName} incoming ${tx.amount} ${tx.currency} from ${tx.displayCounterpartyName}."
                     }
-                    if (tx.type == TransactionType.EXPENSE) {
+                    if (tx.type == TransactionType.EXPENSE && !tx.isInternalTransfer) {
                         openReasonSelection(tx)
                     }
                 }
@@ -281,19 +355,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun scanDeviceSmsInbox() {
+    private var hasRunStartupDiscovery = false
+
+    fun runIncrementalAutoDiscoveryIfNeeded() {
+        if (hasRunStartupDiscovery) return
+        hasRunStartupDiscovery = true
+        viewModelScope.launch {
+            val prefs = repository.getPreferencesOnce()
+            if (!prefs.smsAutoDetectEnabled) return@launch
+            val summary = smsProcessor.scanSmsInbox(forceFullScan = false)
+            if (summary.permissionGranted && (summary.discoveredInstitutions.isNotEmpty() || summary.importedCount > 0)) {
+                _statusBanner.value = buildDiscoveryBanner(summary)
+            }
+        }
+    }
+
+    fun scanDeviceSmsInbox(forceFullScan: Boolean = true) {
         viewModelScope.launch {
             _isBusy.value = true
             try {
-                val summary = smsProcessor.scanSmsInbox()
+                val summary = smsProcessor.scanSmsInbox(forceFullScan = forceFullScan)
                 _statusBanner.value = if (!summary.permissionGranted) {
-                    "SMS permission not granted. You can grant READ_SMS or paste CBE SMS messages manually."
+                    "SMS permission not granted. Grant READ_SMS to automatically discover your banks & wallets, or paste an SMS manually."
                 } else {
-                    "Scanned ${summary.scannedCount} CBE SMS: ${summary.importedCount} new, ${summary.duplicateCount} duplicates, ${summary.failedIgnoredCount} failed ignored."
+                    buildDiscoveryBanner(summary)
                 }
             } finally {
                 _isBusy.value = false
             }
+        }
+    }
+
+    private fun buildDiscoveryBanner(summary: SmsInboxScanSummary): String {
+        val discoveredPart = if (summary.discoveredInstitutions.isNotEmpty()) {
+            "Discovered ${summary.discoveredInstitutions.joinToString(", ")} • "
+        } else ""
+        return when {
+            summary.scannedCount == 0 && summary.discoveredInstitutions.isEmpty() ->
+                if (summary.incremental) "Accounts up to date — no new bank/wallet SMS found."
+                else "No Ethiopian bank or wallet transaction SMS found in your inbox."
+            else ->
+                "${discoveredPart}${summary.importedCount} new transaction(s), ${summary.duplicateCount} already synced."
         }
     }
 
@@ -419,6 +521,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _isBusy.value = true
             try {
                 val allTx = repository.getAllTransactionsOnce()
+                val allAccounts = repository.getAllAccountsOnce()
                 val range = AnalyticsEngine.resolveRange(period, calendarSystem, customStartMillis = customStartMillis, customEndMillis = customEndMillis)
                 val scopedTx = allTx.filter {
                     it.timestampEpochMillis in range.startMillis..range.endMillis
@@ -430,7 +533,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 val reportsDir = File(app.filesDir, "reports").apply { mkdirs() }
                 val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                val fileName = "CBE_Report_${reportType}_${stamp}.xlsx"
+                val fileName = "BirrFlow_Report_${reportType}_${stamp}.xlsx"
                 val outFile = File(reportsDir, fileName)
 
                 val exportRes = withContext(Dispatchers.IO) {
@@ -444,7 +547,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             transactions = scopedTx,
                             tenants = allTenants,
                             rentalPayments = allRentals,
-                            latestCbeBalance = authoritativeCbeBalance
+                            latestCbeBalance = authoritativeCbeBalance,
+                            accounts = allAccounts
                         )
                     }
                 }

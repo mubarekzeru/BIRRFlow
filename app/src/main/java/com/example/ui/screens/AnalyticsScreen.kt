@@ -33,17 +33,20 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.data.db.AccountEntity
 import com.example.data.db.ExpenseCategoryEntity
 import com.example.data.db.IncomeCategoryEntity
 import com.example.data.db.TransactionEntity
 import com.example.data.db.TransactionStatus
 import com.example.data.db.TransactionType
 import com.example.data.db.UserPreferenceEntity
-import com.example.data.repository.FinanceRepository
 import com.example.domain.AnalyticsEngine
 import com.example.domain.AnalyticsFilter
 import com.example.domain.AnalyticsPeriod
+import com.example.domain.PortfolioSummary
+import com.example.ui.components.BalanceHistoryInteractiveChart
 import com.example.ui.components.CategoryDonutChart
+import com.example.ui.components.ChartDrillDownDialog
 import com.example.ui.components.DailySpendingBarChart
 import com.example.ui.components.HorizontalBreakdownBars
 import com.example.ui.components.IncomeExpenseBarChart
@@ -60,10 +63,13 @@ import java.util.Locale
 
 @Composable
 fun AnalyticsScreen(
+    accounts: List<AccountEntity> = emptyList(),
+    portfolio: PortfolioSummary = PortfolioSummary(),
     transactions: List<TransactionEntity>,
     expenseCategories: List<ExpenseCategoryEntity>,
     incomeCategories: List<IncomeCategoryEntity>,
-    preferences: UserPreferenceEntity
+    preferences: UserPreferenceEntity,
+    onEditTransaction: (TransactionEntity) -> Unit = {}
 ) {
     var selectedPeriod by remember { mutableStateOf(AnalyticsPeriod.THIS_MONTH) }
     var compareEnabled by remember { mutableStateOf(false) }
@@ -77,14 +83,20 @@ fun AnalyticsScreen(
     var selectedExpenseCat by remember { mutableStateOf<String?>(null) }
     var selectedIncomeCat by remember { mutableStateOf<String?>(null) }
     var statusFilter by remember { mutableStateOf<String?>(null) }
+    var selectedAccountId by remember { mutableStateOf<Long?>(null) }
+    var excludeInternalTransfers by remember { mutableStateOf(true) }
     var personQuery by remember { mutableStateOf("") }
+    var drillDownState by remember { mutableStateOf<Pair<String, List<TransactionEntity>>?>(null) }
 
     val parsedCustomStart = remember(customStartText) { parseIsoDate(customStartText) }
     val parsedCustomEnd = remember(customEndText) { parseIsoDate(customEndText) }
+    val selectedAccount = remember(accounts, selectedAccountId) { accounts.firstOrNull { it.id == selectedAccountId } }
+    val activeCurrency = selectedAccount?.currency ?: preferences.currencyCode
 
     val filter = remember(
         selectedPeriod, parsedCustomStart, parsedCustomEnd, typeFilter,
-        selectedExpenseCat, selectedIncomeCat, personQuery, rentalOnly, statusFilter
+        selectedExpenseCat, selectedIncomeCat, personQuery, rentalOnly, statusFilter,
+        selectedAccountId, excludeInternalTransfers
     ) {
         AnalyticsFilter(
             period = selectedPeriod,
@@ -96,7 +108,9 @@ fun AnalyticsScreen(
             recipientQuery = if (typeFilter == TransactionType.EXPENSE && personQuery.isNotBlank()) personQuery else null,
             senderQuery = if (typeFilter == TransactionType.INCOME && personQuery.isNotBlank()) personQuery else null,
             rentalOnly = rentalOnly,
-            statusFilter = statusFilter
+            statusFilter = statusFilter,
+            accountIdFilter = selectedAccountId,
+            excludeInternalTransfers = excludeInternalTransfers
         )
     }
 
@@ -109,8 +123,12 @@ fun AnalyticsScreen(
             AnalyticsEngine.comparePeriods(transactions, selectedPeriod, comparePeriod, preferences.calendarSystem)
         } else null
     }
-    val authoritativeCbeBalance = remember(preferences, transactions) {
-        FinanceRepository.resolveAuthoritativeCbeBalance(preferences, transactions)
+
+    val headlineBalanceText = remember(selectedAccount, portfolio, preferences.currencyCode) {
+        when {
+            selectedAccount != null -> selectedAccount.currentBalance?.let { formatCurrency(it, selectedAccount.currency) } ?: "—"
+            else -> portfolio.primaryCurrencyTotal(preferences.currencyCode)?.let { formatCurrency(it.totalBalance, it.currency) } ?: "—"
+        }
     }
 
     LazyColumn(
@@ -129,7 +147,7 @@ fun AnalyticsScreen(
             }
         }
 
-        // All 14+ Period Selector Chips
+        // Period Selector Chips
         item {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(AnalyticsPeriod.entries) { period ->
@@ -165,10 +183,29 @@ fun AnalyticsScreen(
             }
         }
 
-        // Granular Filters
+        // Granular Multi-Account & Category Filters
         item {
-            SectionCard(title = "Filters") {
+            SectionCard(title = "Account & Category Filters") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (accounts.isNotEmpty()) {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            item {
+                                FilterChip(
+                                    selected = selectedAccountId == null,
+                                    onClick = { selectedAccountId = null },
+                                    label = { Text("All Accounts") }
+                                )
+                            }
+                            items(accounts, key = { it.id }) { acct ->
+                                FilterChip(
+                                    selected = selectedAccountId == acct.id,
+                                    onClick = { selectedAccountId = if (selectedAccountId == acct.id) null else acct.id },
+                                    label = { Text(acct.institutionName.take(18)) }
+                                )
+                            }
+                        }
+                    }
+
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         item {
                             FilterChip(selected = typeFilter == null, onClick = { typeFilter = null }, label = { Text("All Types") })
@@ -189,6 +226,15 @@ fun AnalyticsScreen(
                                 label = { Text("Pending Reason") }
                             )
                         }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Exclude own-account transfers", style = MaterialTheme.typography.bodySmall)
+                        Switch(checked = excludeInternalTransfers, onCheckedChange = { excludeInternalTransfers = it })
                     }
 
                     if (typeFilter != TransactionType.INCOME && expenseCategories.isNotEmpty()) {
@@ -238,35 +284,35 @@ fun AnalyticsScreen(
         item {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 KpiTile(
-                    label = "CBE Account Balance",
-                    value = authoritativeCbeBalance?.let { formatCurrency(it, preferences.currencyCode) } ?: "—",
+                    label = selectedAccount?.let { "${it.institutionName} Balance" } ?: "Total Portfolio Balance",
+                    value = headlineBalanceText,
                     accent = ElectricBlueBright,
                     icon = Icons.Rounded.AccountBalance,
-                    subtitle = "Latest bank-reported balance from CBE SMS",
+                    subtitle = selectedAccount?.displayName ?: "${portfolio.includedAccountCount} active bank & wallet account(s)",
                     modifier = Modifier.fillMaxWidth()
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                     KpiTile(
                         label = "Total Income",
-                        value = formatCurrency(result.totalIncome, preferences.currencyCode),
+                        value = formatCurrency(result.totalIncome, activeCurrency),
                         accent = EmeraldIncome,
                         icon = Icons.Rounded.ArrowDownward,
-                        subtitle = "Avg: ${formatCurrency(result.averageIncome, preferences.currencyCode)}",
+                        subtitle = "Avg: ${formatCurrency(result.averageIncome, activeCurrency)}",
                         modifier = Modifier.weight(1f)
                     )
                     KpiTile(
                         label = "Total Expenses",
-                        value = formatCurrency(result.totalExpenses, preferences.currencyCode),
+                        value = formatCurrency(result.totalExpenses, activeCurrency),
                         accent = CoralExpense,
                         icon = Icons.Rounded.ArrowUpward,
-                        subtitle = "Avg: ${formatCurrency(result.averageExpense, preferences.currencyCode)}",
+                        subtitle = "Avg: ${formatCurrency(result.averageExpense, activeCurrency)}",
                         modifier = Modifier.weight(1f)
                     )
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                     KpiTile(
                         label = "Net Cash Flow",
-                        value = formatCurrency(result.netCashFlow, preferences.currencyCode),
+                        value = formatCurrency(result.netCashFlow, activeCurrency),
                         accent = if (result.netCashFlow >= 0) EmeraldIncome else CoralExpense,
                         icon = Icons.Rounded.TrendingUp,
                         subtitle = "${result.incomeCount} in • ${result.expenseCount} out",
@@ -284,17 +330,103 @@ fun AnalyticsScreen(
             }
         }
 
+        // Interactive Bank/Wallet Reported Balance History Chart
+        item {
+            SectionCard(
+                title = "Balance History",
+                subtitle = "Real bank & wallet reported balances over time • Tap any point to inspect"
+            ) {
+                BalanceHistoryInteractiveChart(
+                    points = result.balanceHistory,
+                    onInspectTransaction = onEditTransaction
+                )
+            }
+        }
+
+        // Interactive Cash Flow & Category Charts
+        item {
+            SectionCard(
+                title = "Income vs Expenses",
+                subtitle = "Tap any period column to inspect exact values & drill down"
+            ) {
+                IncomeExpenseBarChart(
+                    points = result.monthlySeries,
+                    currencyCode = activeCurrency,
+                    onDrillDown = { title, txs -> drillDownState = title to txs }
+                )
+            }
+        }
+
+        item {
+            SectionCard(
+                title = "Expense Distribution",
+                subtitle = "Tap any slice or legend item to view transactions"
+            ) {
+                CategoryDonutChart(
+                    items = result.expenseByCategory,
+                    currencyCode = activeCurrency,
+                    centerLabel = "Spent",
+                    onDrillDown = { title, txs -> drillDownState = title to txs }
+                )
+            }
+        }
+
+        if (result.expenseBySubcategory.isNotEmpty()) {
+            item {
+                SectionCard(title = "Spending by Subcategory") {
+                    HorizontalBreakdownBars(
+                        items = result.expenseBySubcategory,
+                        currencyCode = activeCurrency,
+                        onDrillDown = { title, txs -> drillDownState = title to txs }
+                    )
+                }
+            }
+        }
+
+        item {
+            SectionCard(title = "Income Distribution") {
+                HorizontalBreakdownBars(
+                    items = result.incomeByCategory,
+                    currencyCode = activeCurrency,
+                    accentColor = EmeraldIncome,
+                    onDrillDown = { title, txs -> drillDownState = title to txs }
+                )
+            }
+        }
+
+        item {
+            SectionCard(
+                title = "Daily Spending",
+                subtitle = "Tap any bar to view that day's outgoing transactions"
+            ) {
+                DailySpendingBarChart(
+                    points = result.dailySeries,
+                    currencyCode = activeCurrency,
+                    onDrillDown = { title, txs -> drillDownState = title to txs }
+                )
+            }
+        }
+
+        item {
+            SectionCard(title = "Cumulative Cash-Flow Trend") {
+                SavingsTrendLineChart(
+                    points = result.savingsTrend,
+                    currencyCode = activeCurrency
+                )
+            }
+        }
+
         // Key Highlights Card
         item {
             SectionCard(title = "Period Insights") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     InsightLine(
                         "Highest Expense",
-                        result.highestExpense?.let { "${formatCurrency(it.amount, preferences.currencyCode)} (${it.counterpartyName})" } ?: "—"
+                        result.highestExpense?.let { "${formatCurrency(it.amount, it.currency)} (${it.displayCounterpartyName})" } ?: "—"
                     )
                     InsightLine(
                         "Highest Income",
-                        result.highestIncome?.let { "${formatCurrency(it.amount, preferences.currencyCode)} (${it.counterpartyName})" } ?: "—"
+                        result.highestIncome?.let { "${formatCurrency(it.amount, it.currency)} (${it.displayCounterpartyName})" } ?: "—"
                     )
                     InsightLine(
                         "Most Used Expense Category",
@@ -302,13 +434,13 @@ fun AnalyticsScreen(
                     )
                     InsightLine(
                         "Most Frequent Recipient",
-                        result.mostFrequentRecipient?.let { "${it.name} (${it.count}× • ${formatCurrency(it.amount, preferences.currencyCode)})" } ?: "—"
+                        result.mostFrequentRecipient?.let { "${it.name} (${it.count}× • ${formatCurrency(it.amount, activeCurrency)})" } ?: "—"
                     )
                 }
             }
         }
 
-        // Period-over-Period Comparison Card
+        // Period Comparison Card
         item {
             SectionCard(
                 title = "Compare Two Periods",
@@ -343,75 +475,27 @@ fun AnalyticsScreen(
                                 Icon(Icons.Rounded.CompareArrows, contentDescription = null)
                                 Text(cmp.secondary.range.label, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
-                            InsightLine(
-                                "Income Delta",
-                                formatDelta(cmp.incomeDelta, cmp.incomeChangePercent, preferences.currencyCode)
-                            )
-                            InsightLine(
-                                "Expense Delta",
-                                formatDelta(cmp.expenseDelta, cmp.expenseChangePercent, preferences.currencyCode)
-                            )
-                            InsightLine(
-                                "Net Cash Flow Delta",
-                                formatDelta(cmp.netCashFlowDelta, null, preferences.currencyCode)
-                            )
+                            InsightLine("Income Delta", formatDelta(cmp.incomeDelta, cmp.incomeChangePercent, activeCurrency))
+                            InsightLine("Expense Delta", formatDelta(cmp.expenseDelta, cmp.expenseChangePercent, activeCurrency))
+                            InsightLine("Net Cash Flow Delta", formatDelta(cmp.netCashFlowDelta, null, activeCurrency))
                         }
                     }
                 }
             }
         }
 
-        // Charts
-        item {
-            SectionCard(title = "Income vs Expenses") {
-                IncomeExpenseBarChart(points = result.monthlySeries)
-            }
-        }
-
-        item {
-            SectionCard(title = "Expense Distribution") {
-                CategoryDonutChart(
-                    items = result.expenseByCategory,
-                    currencyCode = preferences.currencyCode,
-                    centerLabel = "Spent"
-                )
-            }
-        }
-
-        if (result.expenseBySubcategory.isNotEmpty()) {
-            item {
-                SectionCard(title = "Spending by Subcategory") {
-                    HorizontalBreakdownBars(
-                        items = result.expenseBySubcategory,
-                        currencyCode = preferences.currencyCode
-                    )
-                }
-            }
-        }
-
-        item {
-            SectionCard(title = "Income Distribution") {
-                HorizontalBreakdownBars(
-                    items = result.incomeByCategory,
-                    currencyCode = preferences.currencyCode,
-                    accentColor = EmeraldIncome
-                )
-            }
-        }
-
-        item {
-            SectionCard(title = "Daily Spending") {
-                DailySpendingBarChart(points = result.dailySeries)
-            }
-        }
-
-        item {
-            SectionCard(title = "Savings Trend") {
-                SavingsTrendLineChart(points = result.savingsTrend)
-            }
-        }
-
         item { Spacer(modifier = Modifier.height(72.dp)) }
+    }
+
+    drillDownState?.let { (title, list) ->
+        ChartDrillDownDialog(
+            title = title,
+            transactions = list,
+            calendarSystem = preferences.calendarSystem,
+            currencyCode = activeCurrency,
+            onDismiss = { drillDownState = null },
+            onSelectTransaction = onEditTransaction
+        )
     }
 }
 

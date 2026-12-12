@@ -195,7 +195,7 @@ fun RecipientsAndMemoryScreen(
                         EmptyStateCard(
                             icon = Icons.Rounded.AutoAwesome,
                             title = "Smart Reason Memory is Empty",
-                            subtitle = "Confirm an expense reason for any recipient and CBE Money Tracker will automatically suggest it next time—while always letting you change it."
+                            subtitle = "Confirm an expense reason for any recipient and BirrFlow will automatically suggest it next time—while always letting you change it."
                         )
                     }
                 } else {

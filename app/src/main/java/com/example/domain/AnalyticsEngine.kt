@@ -45,14 +45,18 @@ data class AnalyticsFilter(
     val recipientQuery: String? = null,
     val senderQuery: String? = null,
     val rentalOnly: Boolean = false,
-    val statusFilter: String? = null // null = All non-failed, CONFIRMED, PENDING_REASON
+    val statusFilter: String? = null, // null = All non-failed, CONFIRMED, PENDING_REASON
+    val accountIdFilter: Long? = null,
+    val institutionIdFilter: String? = null,
+    val excludeInternalTransfers: Boolean = true
 )
 
 data class CategoryBreakdown(
     val name: String,
     val amount: Double,
     val count: Int,
-    val percentage: Double
+    val percentage: Double,
+    val transactions: List<TransactionEntity> = emptyList()
 )
 
 data class CounterpartyBreakdown(
@@ -65,7 +69,19 @@ data class TimeSeriesPoint(
     val label: String,
     val income: Double,
     val expense: Double,
-    val net: Double
+    val net: Double,
+    val transactions: List<TransactionEntity> = emptyList()
+)
+
+data class BalanceHistoryPoint(
+    val timestampMillis: Long,
+    val dateLabel: String,
+    val timeLabel: String,
+    val balance: Double,
+    val institutionId: String,
+    val institutionName: String,
+    val currency: String,
+    val transaction: TransactionEntity
 )
 
 data class AnalyticsResult(
@@ -90,7 +106,8 @@ data class AnalyticsResult(
     val topSenders: List<CounterpartyBreakdown>,
     val dailySeries: List<TimeSeriesPoint>,
     val monthlySeries: List<TimeSeriesPoint>,
-    val savingsTrend: List<Pair<String, Double>>
+    val savingsTrend: List<Pair<String, Double>>,
+    val balanceHistory: List<BalanceHistoryPoint> = emptyList()
 )
 
 data class PeriodComparison(
@@ -249,7 +266,14 @@ object AnalyticsEngine {
 
         val filtered = allTransactions.filter { tx ->
             if (tx.status == TransactionStatus.FAILED) return@filter false
+            if (filter.excludeInternalTransfers && tx.isInternalTransfer) return@filter false
             if (tx.timestampEpochMillis < range.startMillis || tx.timestampEpochMillis > range.endMillis) {
+                return@filter false
+            }
+            if (filter.accountIdFilter != null && tx.accountId != filter.accountIdFilter) return@filter false
+            if (!filter.institutionIdFilter.isNullOrBlank() &&
+                !tx.institutionId.equals(filter.institutionIdFilter, ignoreCase = true)
+            ) {
                 return@filter false
             }
             if (filter.typeFilter != null && tx.type != filter.typeFilter) return@filter false
@@ -305,7 +329,8 @@ object AnalyticsEngine {
                     name = name,
                     amount = sum,
                     count = list.size,
-                    percentage = if (totalExpenses > 0.0) (sum / totalExpenses) * 100.0 else 0.0
+                    percentage = if (totalExpenses > 0.0) (sum / totalExpenses) * 100.0 else 0.0,
+                    transactions = list
                 )
             }
             .sortedByDescending { it.amount }
@@ -319,7 +344,8 @@ object AnalyticsEngine {
                     name = name,
                     amount = sum,
                     count = list.size,
-                    percentage = if (totalExpenses > 0.0) (sum / totalExpenses) * 100.0 else 0.0
+                    percentage = if (totalExpenses > 0.0) (sum / totalExpenses) * 100.0 else 0.0,
+                    transactions = list
                 )
             }
             .sortedByDescending { it.amount }
@@ -332,7 +358,8 @@ object AnalyticsEngine {
                     name = name,
                     amount = sum,
                     count = list.size,
-                    percentage = if (totalIncome > 0.0) (sum / totalIncome) * 100.0 else 0.0
+                    percentage = if (totalIncome > 0.0) (sum / totalIncome) * 100.0 else 0.0,
+                    transactions = list
                 )
             }
             .sortedByDescending { it.amount }
@@ -370,7 +397,7 @@ object AnalyticsEngine {
                 } else {
                     dayFmt.format(Date(dayStart))
                 }
-                TimeSeriesPoint(label = lbl, income = inc, expense = exp, net = inc - exp)
+                TimeSeriesPoint(label = lbl, income = inc, expense = exp, net = inc - exp, transactions = list)
             }
 
         // Monthly time series
@@ -400,7 +427,7 @@ object AnalyticsEngine {
                         .getOrElse(month - 1) { "M$month" }
                     "$shortM ${year % 100}"
                 }
-                TimeSeriesPoint(label = lbl, income = inc, expense = exp, net = inc - exp)
+                TimeSeriesPoint(label = lbl, income = inc, expense = exp, net = inc - exp, transactions = list)
             }
 
         // Cumulative savings trend
@@ -409,6 +436,39 @@ object AnalyticsEngine {
             runningSavings += pt.net
             pt.label to runningSavings
         }
+
+        // Bank/Wallet SMS reported balance history (real bank-reported balances only)
+        val balanceHistory = allTransactions
+            .asSequence()
+            .filter { tx ->
+                tx.status != TransactionStatus.FAILED &&
+                    tx.accountBalanceAfter != null &&
+                    tx.timestampEpochMillis in range.startMillis..range.endMillis &&
+                    (filter.accountIdFilter == null || tx.accountId == filter.accountIdFilter) &&
+                    (filter.institutionIdFilter.isNullOrBlank() || tx.institutionId.equals(filter.institutionIdFilter, ignoreCase = true))
+            }
+            .sortedBy { it.timestampEpochMillis }
+            .toList()
+            .takeLast(24)
+            .map { tx ->
+                val dateLbl = EthiopianCalendar.formatDateForSystem(
+                    epochMillis = tx.timestampEpochMillis,
+                    useEthiopian = calendarSystem == CalendarSystem.ETHIOPIAN,
+                    ethYear = tx.ethiopianYear.takeIf { it > 0 },
+                    ethMonth = tx.ethiopianMonth.takeIf { it in 1..13 },
+                    ethDay = tx.ethiopianDay.takeIf { it in 1..30 }
+                )
+                BalanceHistoryPoint(
+                    timestampMillis = tx.timestampEpochMillis,
+                    dateLabel = dateLbl,
+                    timeLabel = tx.timeString,
+                    balance = tx.accountBalanceAfter!!,
+                    institutionId = tx.institutionId,
+                    institutionName = tx.bankName.ifBlank { "Account" },
+                    currency = tx.currency,
+                    transaction = tx
+                )
+            }
 
         return AnalyticsResult(
             range = range,
@@ -432,7 +492,8 @@ object AnalyticsEngine {
             topSenders = topSenders,
             dailySeries = dailySeries,
             monthlySeries = monthlySeries,
-            savingsTrend = savingsTrend
+            savingsTrend = savingsTrend,
+            balanceHistory = balanceHistory
         )
     }
 

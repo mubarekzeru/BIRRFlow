@@ -1,6 +1,6 @@
 {
-  "name": "CBE Money Tracker",
-  "description": "Offline personal finance tracker for Commercial Bank of Ethiopia transactions, smart expense reason memory, rental income management, Ethiopian calendar analytics, and Excel reports.",
+  "name": "BirrFlow",
+  "description": "BirrFlow — Ethiopian Personal Finance Manager supporting Ethiopian banks, digital wallets, authoritative SMS balance sync, interactive financial analytics, rental tracking, and Excel reports.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

@@ -22,20 +22,20 @@ private val DarkColorScheme = darkColorScheme(
     onPrimaryContainer = Color(0xFFDBEAFE),
     secondary = CyanAccent,
     onSecondary = Navy950,
-    secondaryContainer = Color(0xFF123052),
+    secondaryContainer = Color(0xFF103152),
     onSecondaryContainer = Color(0xFFBAE6FD),
-    tertiary = EmeraldIncome,
-    onTertiary = Color.White,
+    tertiary = EmeraldIncomeBright,
+    onTertiary = Navy950,
     tertiaryContainer = EmeraldIncomeContainerDark,
     onTertiaryContainer = Color(0xFFA7F3D0),
-    error = CoralExpense,
-    onError = Color.White,
+    error = CoralExpenseBright,
+    onError = Navy950,
     errorContainer = CoralExpenseContainerDark,
     onErrorContainer = Color(0xFFFECDD3),
     background = Navy950,
-    onBackground = Color(0xFFF1F5F9),
+    onBackground = Color(0xFFF8FAFC),
     surface = Navy900,
-    onSurface = Color(0xFFF1F5F9),
+    onSurface = Color(0xFFF8FAFC),
     surfaceVariant = Navy850,
     onSurfaceVariant = Color(0xFF94A3B8),
     surfaceContainerLowest = Navy950,
@@ -44,15 +44,15 @@ private val DarkColorScheme = darkColorScheme(
     surfaceContainerHigh = Navy800,
     surfaceContainerHighest = Navy700,
     outline = NavyBorder,
-    outlineVariant = Color(0xFF1A2F50)
+    outlineVariant = Color(0xFF1E3250)
 )
 
 private val LightColorScheme = lightColorScheme(
     primary = ElectricBlue,
     onPrimary = Color.White,
-    primaryContainer = Color(0xFFDBEAFE),
+    primaryContainer = Color(0xFFE0ECFF),
     onPrimaryContainer = Color(0xFF0B2559),
-    secondary = Color(0xFF0284C7),
+    secondary = CyanAccent,
     onSecondary = Color.White,
     secondaryContainer = Color(0xFFE0F2FE),
     onSecondaryContainer = Color(0xFF073B5E),
@@ -64,19 +64,19 @@ private val LightColorScheme = lightColorScheme(
     onError = Color.White,
     errorContainer = CoralExpenseContainerLight,
     onErrorContainer = Color(0xFF881337),
-    background = IceBg,
+    background = PureWhite,
     onBackground = SlateInk,
-    surface = IceSurface,
+    surface = PureWhite,
     onSurface = SlateInk,
     surfaceVariant = IceSurfaceAlt,
     onSurfaceVariant = SlateMuted,
-    surfaceContainerLowest = IceSurface,
-    surfaceContainerLow = Color(0xFFF8FAFD),
-    surfaceContainer = IceSurface,
+    surfaceContainerLowest = PureWhite,
+    surfaceContainerLow = SoftWhiteCanvas,
+    surfaceContainer = PureWhite,
     surfaceContainerHigh = IceSurfaceAlt,
-    surfaceContainerHighest = Color(0xFFE2EBF6),
+    surfaceContainerHighest = Color(0xFFE9EFF6),
     outline = IceBorder,
-    outlineVariant = Color(0xFFE2EAF3)
+    outlineVariant = Color(0xFFE6ECF3)
 )
 
 val AppShapes = Shapes(
@@ -87,8 +87,8 @@ val AppShapes = Shapes(
 )
 
 @Composable
-fun CbeMoneyTrackerTheme(
-    themeMode: String = ThemeMode.DARK,
+fun BirrFlowTheme(
+    themeMode: String = ThemeMode.SYSTEM,
     content: @Composable () -> Unit
 ) {
     val useDarkTheme = when (themeMode) {
@@ -116,3 +116,10 @@ fun CbeMoneyTrackerTheme(
         content = content
     )
 }
+
+/** Backward-compatible alias preserving existing call sites/tests. */
+@Composable
+fun CbeMoneyTrackerTheme(
+    themeMode: String = ThemeMode.SYSTEM,
+    content: @Composable () -> Unit
+) = BirrFlowTheme(themeMode = themeMode, content = content)

@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "CBE Money Tracker"
+rootProject.name = "BirrFlow"
 
 include(":app")

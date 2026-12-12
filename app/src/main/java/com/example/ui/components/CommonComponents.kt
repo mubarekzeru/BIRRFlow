@@ -57,6 +57,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.calendar.EthiopianCalendar
+import com.example.data.db.AccountEntity
 import com.example.data.db.CalendarSystem
 import com.example.data.db.DefaultFinanceCatalog
 import com.example.data.db.ExpenseCategoryEntity
@@ -72,6 +73,7 @@ import com.example.ui.theme.CoralExpense
 import com.example.ui.theme.ElectricBlueBright
 import com.example.ui.theme.EmeraldIncome
 import com.example.ui.theme.MonoFontFamily
+import androidx.compose.material3.Switch
 import java.text.NumberFormat
 import java.util.Locale
 import kotlin.math.abs
@@ -212,8 +214,10 @@ fun TransactionRowItem(
     modifier: Modifier = Modifier
 ) {
     val isIncome = transaction.type == TransactionType.INCOME
-    val isPending = transaction.status == TransactionStatus.PENDING_REASON && !isIncome
+    val isPending = transaction.status == TransactionStatus.PENDING_REASON && !isIncome && !transaction.isInternalTransfer
+    val txCurrency = transaction.currency.ifBlank { currencyCode }
     val accent = when {
+        transaction.isInternalTransfer -> ElectricBlueBright
         isPending -> AmberPending
         isIncome -> EmeraldIncome
         else -> CoralExpense
@@ -226,6 +230,7 @@ fun TransactionRowItem(
         ethDay = transaction.ethiopianDay.takeIf { it in 1..30 }
     )
     val categoryDisplay = when {
+        transaction.isInternalTransfer -> "Internal Transfer"
         isPending -> "Pending reason"
         !isIncome -> DefaultFinanceCatalog.normalizeExpenseCategoryName(transaction.categoryNameSnapshot).ifBlank { "Expense" }
         else -> transaction.categoryNameSnapshot.ifBlank { "Income" }
@@ -249,24 +254,11 @@ fun TransactionRowItem(
                 .padding(12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(
-                modifier = Modifier
-                    .size(42.dp)
-                    .clip(CircleShape)
-                    .background(accent.copy(alpha = 0.14f)),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = when {
-                        isPending -> Icons.Rounded.HelpOutline
-                        isIncome -> Icons.Rounded.ArrowDownward
-                        else -> Icons.Rounded.ArrowUpward
-                    },
-                    contentDescription = transaction.type,
-                    tint = accent,
-                    modifier = Modifier.size(20.dp)
-                )
-            }
+            InstitutionLogo(
+                institutionId = transaction.institutionId,
+                fallbackName = transaction.bankName.ifBlank { "Bank" },
+                size = 42.dp
+            )
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
@@ -285,13 +277,13 @@ fun TransactionRowItem(
                         text = categoryDisplay,
                         color = accent
                     )
-                    if (transaction.subcategoryNameSnapshot.isNotBlank()) {
+                    if (transaction.subcategoryNameSnapshot.isNotBlank() && !transaction.isInternalTransfer) {
                         BadgePill(
                             text = transaction.subcategoryNameSnapshot,
                             color = ElectricBlueBright
                         )
                     }
-                    SourceMiniTag(source = transaction.source)
+                    SourceMiniTag(source = transaction.source, bankName = transaction.bankName)
                 }
                 Spacer(modifier = Modifier.height(3.dp))
                 Text(
@@ -309,14 +301,14 @@ fun TransactionRowItem(
             Spacer(modifier = Modifier.width(8.dp))
             Column(horizontalAlignment = Alignment.End) {
                 Text(
-                    text = "${if (isIncome) "+" else "-"}${formatCurrency(transaction.amount, currencyCode)}",
+                    text = "${if (isIncome) "+" else "-"}${formatCurrency(transaction.amount, txCurrency)}",
                     style = MaterialTheme.typography.titleSmall.copy(fontFamily = MonoFontFamily),
-                    color = if (isIncome) EmeraldIncome else CoralExpense,
+                    color = if (transaction.isInternalTransfer) ElectricBlueBright else if (isIncome) EmeraldIncome else CoralExpense,
                     fontWeight = FontWeight.Bold
                 )
-                if (transaction.source == TransactionSource.CBE_SMS && transaction.accountBalanceAfter != null) {
+                if (TransactionSource.isSmsSource(transaction.source) && transaction.accountBalanceAfter != null) {
                     Text(
-                        text = "Bal: ${formatCurrency(transaction.accountBalanceAfter, currencyCode)}",
+                        text = "Bal: ${formatCurrency(transaction.accountBalanceAfter, txCurrency)}",
                         style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -354,15 +346,16 @@ fun BadgePill(text: String, color: Color) {
 }
 
 @Composable
-fun SourceMiniTag(source: String) {
+fun SourceMiniTag(source: String, bankName: String = "") {
     val label = when (source) {
-        TransactionSource.CBE_SMS -> "CBE SMS"
+        TransactionSource.CBE_SMS -> bankName.ifBlank { "CBE" } + " SMS"
+        TransactionSource.BANK_SMS -> bankName.ifBlank { "Bank" } + " SMS"
         TransactionSource.EXCEL_IMPORT -> "Excel"
-        else -> "Manual"
+        else -> bankName.ifBlank { "Manual" }
     }
-    val tint = when (source) {
-        TransactionSource.CBE_SMS -> ElectricBlueBright
-        TransactionSource.EXCEL_IMPORT -> Color(0xFF8B5CF6)
+    val tint = when {
+        TransactionSource.isSmsSource(source) -> ElectricBlueBright
+        source == TransactionSource.EXCEL_IMPORT -> Color(0xFF8B5CF6)
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
     Box(
@@ -371,7 +364,7 @@ fun SourceMiniTag(source: String) {
             .background(tint.copy(alpha = 0.12f))
             .padding(horizontal = 5.dp, vertical = 2.dp)
     ) {
-        Text(text = label, style = MaterialTheme.typography.labelSmall, color = tint)
+        Text(text = label, style = MaterialTheme.typography.labelSmall, color = tint, maxLines = 1)
     }
 }
 
@@ -612,13 +605,14 @@ fun ConfirmExpenseReasonDialog(
 }
 
 /**
- * Dialog to manually create or edit an Income or Expense transaction.
+ * Dialog to manually create or edit an Income or Expense transaction across any bank or wallet account.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AddEditTransactionDialog(
     initialType: String = TransactionType.EXPENSE,
     existing: TransactionEntity? = null,
+    accounts: List<AccountEntity> = emptyList(),
     incomeCategories: List<IncomeCategoryEntity>,
     expenseCategories: List<ExpenseCategoryEntity>,
     expenseSubcategories: List<ExpenseSubcategoryEntity>,
@@ -632,7 +626,9 @@ fun AddEditTransactionDialog(
         subcategoryId: Long?,
         reason: String,
         notes: String,
-        reference: String
+        reference: String,
+        accountId: Long?,
+        isInternalTransfer: Boolean
     ) -> Unit
 ) {
     var txType by remember { mutableStateOf(existing?.type ?: initialType) }
@@ -643,10 +639,15 @@ fun AddEditTransactionDialog(
     var reason by remember { mutableStateOf(existing?.reasonText.orEmpty()) }
     var notes by remember { mutableStateOf(existing?.notes.orEmpty()) }
     var reference by remember { mutableStateOf(existing?.referenceNumber.orEmpty()) }
+    var selectedAccountId by remember {
+        mutableStateOf(existing?.accountId ?: accounts.firstOrNull { it.isPrimary }?.id ?: accounts.firstOrNull()?.id)
+    }
+    var isInternalTransfer by remember { mutableStateOf(existing?.isInternalTransfer ?: false) }
 
     val availableSubs = remember(selectedCatId, expenseSubcategories) {
         expenseSubcategories.filter { it.categoryId == selectedCatId }
     }
+    val activeCurrency = accounts.firstOrNull { it.id == selectedAccountId }?.currency ?: existing?.currency ?: "ETB"
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -689,10 +690,31 @@ fun AddEditTransactionDialog(
                     )
                 }
 
+                if (accounts.isNotEmpty()) {
+                    Text("Account / Wallet", style = MaterialTheme.typography.labelLarge)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        accounts.forEach { acc ->
+                            FilterChip(
+                                selected = selectedAccountId == acc.id,
+                                onClick = { selectedAccountId = acc.id },
+                                label = {
+                                    Text(
+                                        "${acc.institutionName.take(14)} (${acc.currency})",
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                }
+                            )
+                        }
+                    }
+                }
+
                 OutlinedTextField(
                     value = amountText,
                     onValueChange = { amountText = it },
-                    label = { Text("Amount (ETB)") },
+                    label = { Text("Amount ($activeCurrency)") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth().testTag("tx_amount_input")
@@ -705,6 +727,22 @@ fun AddEditTransactionDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth().testTag("tx_counterparty_input")
                 )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Internal own-account transfer", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "Excluded from consolidated Income/Expenses",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(checked = isInternalTransfer, onCheckedChange = { isInternalTransfer = it })
+                }
 
                 Text(
                     if (txType == TransactionType.INCOME) "Income Category" else "Expense Category",
@@ -790,7 +828,9 @@ fun AddEditTransactionDialog(
                             selectedSubId,
                             reason,
                             notes,
-                            reference
+                            reference,
+                            selectedAccountId,
+                            isInternalTransfer
                         )
                     }
                 },
@@ -805,6 +845,57 @@ fun AddEditTransactionDialog(
                 onClick = onDismiss,
                 colors = ButtonDefaults.outlinedButtonColors()
             ) { Text("Cancel") }
+        }
+    )
+}
+
+/**
+ * Interactive drill-down modal showing the exact matching transactions behind any tapped chart bar,
+ * donut category slice, or balance history point.
+ */
+@Composable
+fun ChartDrillDownDialog(
+    title: String,
+    transactions: List<TransactionEntity>,
+    calendarSystem: String,
+    currencyCode: String,
+    onDismiss: () -> Unit,
+    onSelectTransaction: (TransactionEntity) -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column {
+                Text(title, style = MaterialTheme.typography.titleLarge)
+                Text(
+                    "${transactions.size} matching transaction(s)",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                transactions.take(25).forEach { tx ->
+                    TransactionRowItem(
+                        transaction = tx,
+                        calendarSystem = calendarSystem,
+                        currencyCode = currencyCode,
+                        onClick = {
+                            onDismiss()
+                            onSelectTransaction(tx)
+                        }
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
         }
     )
 }

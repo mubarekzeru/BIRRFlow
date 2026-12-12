@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -39,7 +40,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -47,24 +51,30 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.calendar.EthiopianCalendar
+import com.example.data.db.AccountEntity
+import com.example.data.db.AccountStatus
+import com.example.data.db.BalanceSource
 import com.example.data.db.CalendarSystem
 import com.example.data.db.TransactionEntity
 import com.example.data.db.TransactionStatus
 import com.example.data.db.TransactionType
 import com.example.data.db.UserPreferenceEntity
-import com.example.data.repository.FinanceRepository
 import com.example.domain.AnalyticsEngine
 import com.example.domain.AnalyticsFilter
 import com.example.domain.AnalyticsPeriod
+import com.example.domain.PortfolioSummary
+import com.example.ui.components.BadgePill
 import com.example.ui.components.CategoryDonutChart
+import com.example.ui.components.ChartDrillDownDialog
 import com.example.ui.components.DailySpendingBarChart
 import com.example.ui.components.EmptyStateCard
 import com.example.ui.components.HorizontalBreakdownBars
 import com.example.ui.components.IncomeExpenseBarChart
+import com.example.ui.components.InstitutionLogo
 import com.example.ui.components.KpiTile
-import com.example.ui.components.SavingsTrendLineChart
 import com.example.ui.components.SectionCard
 import com.example.ui.components.TransactionRowItem
 import com.example.ui.components.formatCurrency
@@ -72,19 +82,24 @@ import com.example.ui.theme.AmberPending
 import com.example.ui.theme.CoralExpense
 import com.example.ui.theme.CyanAccent
 import com.example.ui.theme.ElectricBlue
-import com.example.ui.theme.ElectricBlueBright
 import com.example.ui.theme.EmeraldIncome
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.Navy800
 import com.example.ui.theme.Navy900
 import com.example.ui.theme.Navy950
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun DashboardScreen(
+    accounts: List<AccountEntity>,
+    portfolio: PortfolioSummary,
     transactions: List<TransactionEntity>,
     pendingExpenses: List<TransactionEntity>,
     preferences: UserPreferenceEntity,
     onAddTransaction: () -> Unit,
+    onOpenAccounts: () -> Unit,
     onOpenSmsHub: () -> Unit,
     onOpenReports: () -> Unit,
     onOpenTransactions: () -> Unit,
@@ -93,8 +108,13 @@ fun DashboardScreen(
     onConfirmReason: (TransactionEntity) -> Unit,
     onEditTransaction: (TransactionEntity) -> Unit
 ) {
+    var drillDownState by remember { mutableStateOf<Pair<String, List<TransactionEntity>>?>(null) }
+
     val validTx = remember(transactions) {
         transactions.filter { it.status != TransactionStatus.FAILED }
+    }
+    val activeAccounts = remember(accounts) {
+        accounts.filter { it.accountStatus == AccountStatus.ACTIVE }
     }
     val allTimeAnalytics = remember(validTx, preferences.calendarSystem) {
         AnalyticsEngine.analyze(validTx, AnalyticsFilter(period = AnalyticsPeriod.ALL_TIME), preferences.calendarSystem)
@@ -103,8 +123,14 @@ fun DashboardScreen(
         AnalyticsEngine.analyze(validTx, AnalyticsFilter(period = AnalyticsPeriod.THIS_MONTH), preferences.calendarSystem)
     }
 
-    val authoritativeCbeBalance = remember(preferences, validTx) {
-        FinanceRepository.resolveAuthoritativeCbeBalance(preferences, validTx)
+    val primaryTotal = portfolio.primaryCurrencyTotal(preferences.currencyCode)
+    val secondaryTotals = remember(portfolio.currencyTotals, primaryTotal) {
+        portfolio.currencyTotals.filter { it.currency != primaryTotal?.currency }
+    }
+    val lastSyncedLabel = remember(portfolio.newestSyncTimestamp) {
+        if (portfolio.newestSyncTimestamp > 0L) {
+            "Synced ${SimpleDateFormat("MMM d, HH:mm", Locale.US).format(Date(portfolio.newestSyncTimestamp))}"
+        } else null
     }
 
     val todayHeader = remember(preferences.calendarSystem) {
@@ -122,25 +148,28 @@ fun DashboardScreen(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Top Brand & Calendar Pill Row
+        // Brand & Calendar Header
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "CBE Money Tracker",
+                        text = "BirrFlow",
                         style = MaterialTheme.typography.headlineSmall,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = todayHeader,
+                        text = "Ethiopian Personal Finance • $todayHeader",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
+                Spacer(modifier = Modifier.width(8.dp))
                 Surface(
                     modifier = Modifier
                         .clip(RoundedCornerShape(12.dp))
@@ -171,7 +200,7 @@ fun DashboardScreen(
             }
         }
 
-        // Premium Banking Hero Balance Card (Authoritative CBE SMS Balance as primary source of truth)
+        // Consolidated Multi-Bank & Wallet Total Balance Hero Card
         item {
             Surface(
                 modifier = Modifier.fillMaxWidth(),
@@ -196,24 +225,40 @@ fun DashboardScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "CBE Account Balance",
+                                    text = "Total Balance",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = Color(0xFF93C5FD)
                                 )
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
-                                    text = authoritativeCbeBalance?.let { formatCurrency(it, preferences.currencyCode) } ?: "—",
+                                    text = primaryTotal?.let { formatCurrency(it.totalBalance, it.currency) } ?: "—",
                                     style = MaterialTheme.typography.displaySmall.copy(fontFamily = MonoFontFamily),
                                     color = Color.White,
                                     fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.testTag("hero_cbe_balance")
+                                    modifier = Modifier.testTag("hero_total_balance")
                                 )
+                                if (secondaryTotals.isNotEmpty()) {
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        secondaryTotals.forEach { sec ->
+                                            Text(
+                                                text = formatCurrency(sec.totalBalance, sec.currency),
+                                                style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFontFamily),
+                                                color = CyanAccent
+                                            )
+                                        }
+                                    }
+                                }
                                 Spacer(modifier = Modifier.height(2.dp))
                                 Text(
-                                    text = if (authoritativeCbeBalance != null) {
-                                        "Synced directly from latest CBE bank SMS"
-                                    } else {
-                                        "Waiting for a CBE SMS with reported balance"
+                                    text = when {
+                                        primaryTotal != null && portfolio.includedAccountCount > 0 ->
+                                            buildString {
+                                                append("Across ${portfolio.includedAccountCount} active account(s)")
+                                                if (lastSyncedLabel != null) append(" • $lastSyncedLabel")
+                                            }
+                                        primaryTotal != null -> "Synced from latest bank SMS"
+                                        else -> "Add a bank/wallet or enable SMS sync to track live balances"
                                     },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = Color(0xFF94A3B8)
@@ -224,19 +269,20 @@ fun DashboardScreen(
                                 modifier = Modifier
                                     .size(44.dp)
                                     .clip(RoundedCornerShape(14.dp))
-                                    .background(ElectricBlue.copy(alpha = 0.28f)),
+                                    .background(ElectricBlue.copy(alpha = 0.28f))
+                                    .clickable(onClick = onOpenAccounts),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
                                     Icons.Rounded.AccountBalance,
-                                    contentDescription = "CBE Account Balance",
+                                    contentDescription = "Manage Accounts",
                                     tint = CyanAccent,
                                     modifier = Modifier.size(24.dp)
                                 )
                             }
                         }
 
-                        // Separate Cash-Flow Analytics Strip (never treated as bank account balance)
+                        // External Cash Flow Strip (internal own-account transfers excluded)
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = Navy900.copy(alpha = 0.65f),
@@ -255,19 +301,23 @@ fun DashboardScreen(
                                 ) {
                                     Icon(
                                         Icons.Rounded.AccountBalanceWallet,
-                                        contentDescription = "Tracked Net Cash Flow",
+                                        contentDescription = "Net Cash Flow",
                                         tint = CyanAccent,
                                         modifier = Modifier.size(16.dp)
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Column {
                                         Text(
-                                            text = "Tracked Net Cash Flow",
+                                            text = "Consolidated Net Cash Flow",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = Color(0xFFBFDBFE)
                                         )
                                         Text(
-                                            text = "Recorded Income − Expenses (separate from bank balance)",
+                                            text = if (portfolio.internalTransferCount > 0) {
+                                                "${portfolio.internalTransferCount} internal transfer(s) excluded from totals"
+                                            } else {
+                                                "External Income − Expenses (separate from bank balances)"
+                                            },
                                             style = MaterialTheme.typography.labelSmall,
                                             color = Color(0xFF94A3B8)
                                         )
@@ -283,7 +333,6 @@ fun DashboardScreen(
                             }
                         }
 
-                        // Total Income / Total Expenses / Net Cash Flow Strip
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -306,7 +355,68 @@ fun DashboardScreen(
             }
         }
 
-        // Pending Expense Confirmations Alert Card (Never lost even if notification dismissed!)
+        // Banks & Digital Wallets Quick Strip
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Your Banks & Wallets",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    TextButton(onClick = onOpenAccounts) {
+                        Text(if (activeAccounts.isEmpty()) "Discover" else "Manage (${activeAccounts.size})")
+                    }
+                }
+                if (activeAccounts.isEmpty()) {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable(onClick = onOpenAccounts),
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Rounded.AccountBalance,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Auto-Discover Your Banks & Wallets",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = "Scan your local SMS inbox to show only the Ethiopian banks and wallets you actually use — 100% offline.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        items(activeAccounts, key = { it.id }) { acct ->
+                            AccountMiniCard(account = acct, onClick = onOpenAccounts)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pending Expense Confirmations Alert Card
         if (pendingExpenses.isNotEmpty()) {
             item {
                 Surface(
@@ -348,12 +458,14 @@ fun DashboardScreen(
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = pendingTx.counterpartyName,
+                                            text = pendingTx.displayCounterpartyName,
                                             style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.SemiBold
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
                                         )
                                         Text(
-                                            text = formatCurrency(pendingTx.amount, preferences.currencyCode),
+                                            text = "${pendingTx.bankName} • ${formatCurrency(pendingTx.amount, pendingTx.currency)}",
                                             style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFontFamily),
                                             color = CoralExpense
                                         )
@@ -395,7 +507,7 @@ fun DashboardScreen(
                 ) {
                     Icon(Icons.Rounded.Sms, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("CBE SMS", style = MaterialTheme.typography.labelLarge)
+                    Text("SMS Sync", style = MaterialTheme.typography.labelLarge)
                 }
                 FilledTonalButton(
                     onClick = onOpenReports,
@@ -444,66 +556,67 @@ fun DashboardScreen(
             }
         }
 
-        // Charts: Income vs Expenses & Monthly Spending
+        // Interactive Charts
         item {
             SectionCard(
                 title = "Income vs Expenses",
-                subtitle = "Monthly comparison (${if (preferences.calendarSystem == CalendarSystem.ETHIOPIAN) "Ethiopian" else "Gregorian"} calendar)",
+                subtitle = "Tap any month to inspect & drill down",
                 trailing = {
-                    TextButton(onClick = onOpenAnalytics) { Text("Full Analytics") }
+                    TextButton(onClick = onOpenAnalytics) { Text("Analytics") }
                 }
             ) {
-                IncomeExpenseBarChart(points = allTimeAnalytics.monthlySeries)
+                IncomeExpenseBarChart(
+                    points = allTimeAnalytics.monthlySeries,
+                    currencyCode = preferences.currencyCode,
+                    onDrillDown = { title, txs -> drillDownState = title to txs }
+                )
             }
         }
 
-        // Spending by Category Donut Chart
         item {
             SectionCard(
                 title = "Expense Category Breakdown",
-                subtitle = "Food categories unified under የምግብ"
+                subtitle = "Tap any slice or category to inspect transactions"
             ) {
                 CategoryDonutChart(
                     items = allTimeAnalytics.expenseByCategory,
                     currencyCode = preferences.currencyCode,
-                    centerLabel = "Expenses"
+                    centerLabel = "Expenses",
+                    onDrillDown = { title, txs -> drillDownState = title to txs }
                 )
             }
         }
 
-        // Daily Spending & Income Sources & Savings Trend
         item {
             SectionCard(
                 title = "Daily Spending",
-                subtitle = "Recent daily outflow activity"
+                subtitle = "Tap any day to view transactions"
             ) {
-                DailySpendingBarChart(points = allTimeAnalytics.dailySeries)
-            }
-        }
-
-        item {
-            SectionCard(
-                title = "Income Sources Breakdown",
-                subtitle = "የቤት ኪራይ, ደመወዝ, የደሴው ቤት & custom sources"
-            ) {
-                HorizontalBreakdownBars(
-                    items = allTimeAnalytics.incomeByCategory,
+                DailySpendingBarChart(
+                    points = allTimeAnalytics.dailySeries,
                     currencyCode = preferences.currencyCode,
-                    accentColor = EmeraldIncome
+                    onDrillDown = { title, txs -> drillDownState = title to txs }
                 )
             }
         }
 
-        item {
-            SectionCard(
-                title = "Cumulative Savings Trend",
-                subtitle = "Running net balance over time"
-            ) {
-                SavingsTrendLineChart(points = allTimeAnalytics.savingsTrend)
+        if (allTimeAnalytics.incomeByCategory.isNotEmpty()) {
+            item {
+                SectionCard(
+                    title = "Income Sources Breakdown",
+                    subtitle = "Tap any source to view matching records"
+                ) {
+                    HorizontalBreakdownBars(
+                        items = allTimeAnalytics.incomeByCategory,
+                        currencyCode = preferences.currencyCode,
+                        accentColor = EmeraldIncome,
+                        onDrillDown = { title, txs -> drillDownState = title to txs }
+                    )
+                }
             }
         }
 
-        // Recent Transactions Header
+        // Recent Transactions
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -523,10 +636,10 @@ fun DashboardScreen(
             item {
                 EmptyStateCard(
                     icon = Icons.Rounded.AccountBalanceWallet,
-                    title = "Ready to Track Your CBE Finances",
-                    subtitle = "Enable automatic CBE SMS tracking, test anonymized CBE SMS samples, import your original Excel workbook, or record your first transaction.",
-                    actionLabel = "Test or Import CBE SMS",
-                    onAction = onOpenSmsHub
+                    title = "Welcome to BirrFlow",
+                    subtitle = "Add your Ethiopian bank or digital wallet accounts, enable local SMS sync, import an existing Excel workbook, or record your first transaction.",
+                    actionLabel = "Set Up Accounts",
+                    onAction = onOpenAccounts
                 )
             }
         } else {
@@ -536,7 +649,7 @@ fun DashboardScreen(
                     calendarSystem = preferences.calendarSystem,
                     currencyCode = preferences.currencyCode,
                     onClick = { onEditTransaction(tx) },
-                    onConfirmReasonClick = if (tx.status == TransactionStatus.PENDING_REASON && tx.type == TransactionType.EXPENSE) {
+                    onConfirmReasonClick = if (tx.status == TransactionStatus.PENDING_REASON && tx.type == TransactionType.EXPENSE && !tx.isInternalTransfer) {
                         { onConfirmReason(tx) }
                     } else null
                 )
@@ -544,6 +657,91 @@ fun DashboardScreen(
         }
 
         item { Spacer(modifier = Modifier.height(72.dp)) }
+    }
+
+    drillDownState?.let { (title, list) ->
+        ChartDrillDownDialog(
+            title = title,
+            transactions = list,
+            calendarSystem = preferences.calendarSystem,
+            currencyCode = preferences.currencyCode,
+            onDismiss = { drillDownState = null },
+            onSelectTransaction = onEditTransaction
+        )
+    }
+}
+
+@Composable
+private fun AccountMiniCard(
+    account: AccountEntity,
+    onClick: () -> Unit
+) {
+    val sourceColor = when (account.balanceSource) {
+        BalanceSource.BANK_REPORTED, BalanceSource.API_SYNCED -> EmeraldIncome
+        BalanceSource.MANUAL, BalanceSource.SMS_DERIVED -> ElectricBlue
+        else -> AmberPending
+    }
+    Surface(
+        modifier = Modifier
+            .width(178.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                InstitutionLogo(
+                    institutionId = account.institutionId,
+                    fallbackName = account.institutionName,
+                    size = 32.dp
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = account.institutionName,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = account.maskedAccountNumber.ifBlank { account.displayName },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            Text(
+                text = account.currentBalance?.let { formatCurrency(it, account.currency) } ?: "Balance unavailable",
+                style = if (account.currentBalance != null) {
+                    MaterialTheme.typography.titleSmall.copy(fontFamily = MonoFontFamily)
+                } else {
+                    MaterialTheme.typography.labelMedium
+                },
+                fontWeight = FontWeight.Bold,
+                color = if (account.currentBalance != null) {
+                    MaterialTheme.colorScheme.onSurface
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            BadgePill(
+                text = when {
+                    account.currentBalance == null -> "Unavailable"
+                    account.balanceSource == BalanceSource.BANK_REPORTED -> "Verified SMS"
+                    account.balanceSource == BalanceSource.MANUAL -> "Manual"
+                    account.balanceSource == BalanceSource.SMS_DERIVED -> "SMS Sync"
+                    else -> "Unavailable"
+                },
+                color = sourceColor
+            )
+        }
     }
 }
 

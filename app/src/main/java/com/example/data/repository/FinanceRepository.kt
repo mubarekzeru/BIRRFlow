@@ -1,7 +1,13 @@
 package com.example.data.repository
 
 import com.example.calendar.EthiopianCalendar
+import com.example.data.catalog.EthiopianInstitutionDirectory
+import com.example.data.catalog.InstitutionKind
+import com.example.data.db.AccountEntity
+import com.example.data.db.AccountStatus
+import com.example.data.db.AccountType
 import com.example.data.db.AppDatabase
+import com.example.data.db.BalanceSource
 import com.example.data.db.CalendarSystem
 import com.example.data.db.DefaultFinanceCatalog
 import com.example.data.db.ExpenseCategoryEntity
@@ -29,6 +35,7 @@ import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.ln
 
 data class SuggestedReason(
@@ -59,6 +66,7 @@ data class BackupRestoreSummary(
 
 class FinanceRepository(private val db: AppDatabase) {
 
+    val accounts: Flow<List<AccountEntity>> = db.accountDao().observeAll()
     val transactions: Flow<List<TransactionEntity>> = db.transactionDao().observeAll()
     val pendingExpenses: Flow<List<TransactionEntity>> = db.transactionDao().observePendingExpenses()
     val incomeCategories: Flow<List<IncomeCategoryEntity>> = db.incomeCategoryDao().observeAll()
@@ -169,6 +177,239 @@ class FinanceRepository(private val db: AppDatabase) {
             }
         }
 
+    // ---- Multi-Bank & Multi-Wallet Accounts ----
+
+    suspend fun getAllAccountsOnce(): List<AccountEntity> = withContext(Dispatchers.IO) {
+        db.accountDao().getAllOnce()
+    }
+
+    suspend fun getAccountById(accountId: Long): AccountEntity? = withContext(Dispatchers.IO) {
+        db.accountDao().getById(accountId)
+    }
+
+    suspend fun saveAccount(account: AccountEntity): Long = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val existingAll = db.accountDao().getAllOnce()
+        val makePrimary = account.isPrimary || (account.id == 0L && existingAll.isEmpty())
+        if (makePrimary) {
+            db.accountDao().clearPrimaryFlags()
+        }
+        val institution = EthiopianInstitutionDirectory.findById(account.institutionId)
+        val normalizedCurrency = account.currency.trim().uppercase(Locale.US).ifEmpty { "ETB" }
+        val normalizedBalanceSource = when {
+            account.currentBalance == null -> BalanceSource.UNKNOWN
+            account.balanceSource == BalanceSource.UNKNOWN -> BalanceSource.MANUAL
+            else -> account.balanceSource
+        }
+        val toSave = account.copy(
+            institutionName = account.institutionName.trim().ifEmpty { institution?.officialName ?: "Financial Account" },
+            institutionKind = account.institutionKind.ifBlank { institution?.kind ?: InstitutionKind.BANK },
+            nickname = account.nickname.trim(),
+            maskedAccountNumber = account.maskedAccountNumber.trim(),
+            currency = normalizedCurrency,
+            balanceSource = normalizedBalanceSource,
+            lastSyncedAt = if (account.currentBalance != null && account.lastSyncedAt == 0L) now else account.lastSyncedAt,
+            isPrimary = makePrimary,
+            createdAt = if (account.createdAt == 0L) now else account.createdAt
+        )
+        if (toSave.id == 0L) {
+            db.accountDao().insert(toSave)
+        } else {
+            db.accountDao().update(toSave)
+            toSave.id
+        }
+    }
+
+    suspend fun updateManualAccountBalance(
+        accountId: Long,
+        newBalance: Double,
+        currency: String? = null
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (newBalance.isNaN() || newBalance.isInfinite() || newBalance < 0.0) return@withContext false
+        val existing = db.accountDao().getById(accountId) ?: return@withContext false
+        val now = System.currentTimeMillis()
+        db.accountDao().update(
+            existing.copy(
+                currentBalance = newBalance,
+                currency = currency?.trim()?.uppercase(Locale.US)?.ifEmpty { existing.currency } ?: existing.currency,
+                balanceSource = BalanceSource.MANUAL,
+                lastSyncedAt = now
+            )
+        )
+        true
+    }
+
+    suspend fun setAccountIncludedInTotal(accountId: Long, include: Boolean) = withContext(Dispatchers.IO) {
+        val existing = db.accountDao().getById(accountId) ?: return@withContext
+        db.accountDao().update(
+            existing.copy(includeInTotal = include)
+        )
+    }
+
+    suspend fun setAccountStatus(accountId: Long, status: String) = withContext(Dispatchers.IO) {
+        val existing = db.accountDao().getById(accountId) ?: return@withContext
+        db.accountDao().update(
+            existing.copy(accountStatus = status)
+        )
+    }
+
+    suspend fun setPrimaryAccount(accountId: Long) = withContext(Dispatchers.IO) {
+        val existing = db.accountDao().getById(accountId) ?: return@withContext
+        db.accountDao().clearPrimaryFlags()
+        db.accountDao().update(
+            existing.copy(
+                isPrimary = true,
+                accountStatus = AccountStatus.ACTIVE
+            )
+        )
+    }
+
+    /**
+     * Deletes an account cleanly while preserving ALL historical transactions by setting
+     * transaction.accountId = NULL first. Unrelated financial history is never deleted.
+     */
+    suspend fun deleteAccountKeepingTransactions(accountId: Long) = withContext(Dispatchers.IO) {
+        db.transactionDao().unlinkAccountFromTransactions(accountId)
+        db.accountDao().deleteById(accountId)
+    }
+
+    /**
+     * Updates a specific account's authoritative balance ONLY when the incoming SMS carries an
+     * explicit balance and its timestamp is newer than (or equal to) the account's last sync time.
+     * Older SMS messages NEVER overwrite a newer balance, and accounts remain strictly isolated.
+     */
+    suspend fun updateAccountAuthoritativeBalanceIfNewer(
+        accountId: Long,
+        reportedBalance: Double,
+        smsTimestampMillis: Long,
+        balanceSource: String = BalanceSource.BANK_REPORTED
+    ) = withContext(Dispatchers.IO) {
+        if (reportedBalance.isNaN() || reportedBalance.isInfinite() || reportedBalance < 0.0) return@withContext
+        val account = db.accountDao().getById(accountId) ?: return@withContext
+        val isUnverifiedSource = account.balanceSource == BalanceSource.UNKNOWN ||
+            account.balanceSource == BalanceSource.ESTIMATED
+        val shouldUpdate = account.currentBalance == null ||
+            isUnverifiedSource ||
+            smsTimestampMillis >= account.lastSyncedAt
+        if (shouldUpdate) {
+            db.accountDao().update(
+                account.copy(
+                    currentBalance = reportedBalance,
+                    balanceSource = balanceSource,
+                    lastSyncedAt = smsTimestampMillis
+                )
+            )
+        }
+    }
+
+    suspend fun syncAccountBalanceFromDatabase(accountId: Long) = withContext(Dispatchers.IO) {
+        val account = db.accountDao().getById(accountId) ?: return@withContext
+        val latestSms = db.transactionDao().getLatestSmsBalanceForAccount(accountId)
+        if (latestSms != null && latestSms.accountBalanceAfter != null) {
+            db.accountDao().update(
+                account.copy(
+                    currentBalance = latestSms.accountBalanceAfter,
+                    balanceSource = BalanceSource.BANK_REPORTED,
+                    lastSyncedAt = latestSms.timestampEpochMillis
+                )
+            )
+        } else if (account.balanceSource == BalanceSource.BANK_REPORTED ||
+            account.balanceSource == BalanceSource.SMS_DERIVED
+        ) {
+            db.accountDao().update(
+                account.copy(
+                    currentBalance = null,
+                    balanceSource = BalanceSource.UNKNOWN,
+                    lastSyncedAt = 0L
+                )
+            )
+        }
+    }
+
+    /**
+     * Resolves an existing account for an incoming bank/wallet SMS or creates a new real account
+     * record automatically when that institution/account mask has not been added yet.
+     */
+    suspend fun findOrCreateAccountForSms(
+        institutionId: String,
+        bankName: String,
+        maskedAccountNumber: String,
+        currency: String = "ETB"
+    ): Long = withContext(Dispatchers.IO) {
+        val cleanInstId = institutionId.trim().lowercase(Locale.US).ifEmpty {
+            EthiopianInstitutionDirectory.inferInstitutionId(bankName)
+        }
+        val cleanMask = maskedAccountNumber.trim()
+        val maskLast4 = extractLastFourDigits(cleanMask)
+        val existingForInst = db.accountDao().getByInstitution(cleanInstId)
+
+        if (cleanMask.isNotEmpty()) {
+            val exact = existingForInst.firstOrNull {
+                it.maskedAccountNumber.equals(cleanMask, ignoreCase = true)
+            }
+            if (exact != null) return@withContext exact.id
+
+            if (maskLast4 != null) {
+                val suffixMatch = existingForInst.firstOrNull {
+                    extractLastFourDigits(it.maskedAccountNumber) == maskLast4
+                }
+                if (suffixMatch != null) {
+                    if (suffixMatch.maskedAccountNumber.length < cleanMask.length) {
+                        db.accountDao().update(
+                            suffixMatch.copy(maskedAccountNumber = cleanMask)
+                        )
+                    }
+                    return@withContext suffixMatch.id
+                }
+            }
+
+            // Adopt an unmasked single account for this institution if one exists
+            val unmasked = existingForInst.firstOrNull { it.maskedAccountNumber.isBlank() }
+            if (unmasked != null) {
+                db.accountDao().update(
+                    unmasked.copy(maskedAccountNumber = cleanMask)
+                )
+                return@withContext unmasked.id
+            }
+        } else if (existingForInst.isNotEmpty()) {
+            return@withContext existingForInst.first().id
+        }
+
+        val info = EthiopianInstitutionDirectory.findById(cleanInstId)
+        val isWallet = info?.kind == InstitutionKind.WALLET
+        val label = when {
+            isWallet -> "${info?.shortName ?: bankName} Wallet"
+            maskLast4 != null -> "Account ••••$maskLast4"
+            else -> "Primary Account"
+        }
+        saveAccount(
+            AccountEntity(
+                institutionId = cleanInstId,
+                institutionName = info?.officialName ?: bankName.ifBlank { "Financial Institution" },
+                institutionKind = info?.kind ?: InstitutionKind.BANK,
+                nickname = label,
+                maskedAccountNumber = cleanMask,
+                accountType = if (isWallet) AccountType.MOBILE_WALLET else AccountType.SAVINGS,
+                currency = currency.trim().uppercase(Locale.US).ifEmpty { "ETB" },
+                currentBalance = null,
+                balanceSource = BalanceSource.UNKNOWN,
+                lastSyncedAt = 0L,
+                includeInTotal = true,
+                accountStatus = AccountStatus.ACTIVE,
+                isPrimary = db.accountDao().getAllOnce().isEmpty()
+            )
+        )
+    }
+
+    suspend fun setTransactionInternalTransfer(txId: Long, isInternal: Boolean) = withContext(Dispatchers.IO) {
+        val tx = db.transactionDao().getById(txId) ?: return@withContext
+        val linked = tx.linkedTransferId
+        db.transactionDao().setInternalTransferLink(txId, isInternal, if (isInternal) linked else null)
+        if (!isInternal && linked != null) {
+            db.transactionDao().setInternalTransferLink(linked, false, null)
+        }
+    }
+
     // ---- Transactions & Duplicate Protection ----
 
     suspend fun recordTransaction(
@@ -200,7 +441,12 @@ class FinanceRepository(private val db: AppDatabase) {
         destinationAccount: String = "",
         bankName: String = "CBE",
         debugSmsRedacted: String = "",
-        transactionSubtype: String = TransactionSubtype.TRANSFER
+        transactionSubtype: String = TransactionSubtype.TRANSFER,
+        accountId: Long? = null,
+        institutionId: String = "",
+        currency: String = "ETB",
+        isInternalTransfer: Boolean = false,
+        linkedTransferId: Long? = null
     ): SaveTransactionResult = withContext(Dispatchers.IO) {
         if (status == TransactionStatus.FAILED) {
             return@withContext SaveTransactionResult.IgnoredFailed("Failed transactions are never registered as completed.")
@@ -210,12 +456,21 @@ class FinanceRepository(private val db: AppDatabase) {
             return@withContext SaveTransactionResult.IgnoredFailed("Amount must be positive.")
         }
 
+        val resolvedInstitutionId = institutionId.trim().lowercase(Locale.US).ifEmpty {
+            EthiopianInstitutionDirectory.inferInstitutionId(bankName)
+        }
+        val resolvedBankName = bankName.trim().ifEmpty {
+            EthiopianInstitutionDirectory.findById(resolvedInstitutionId)?.shortName ?: "CBE"
+        }
+        val resolvedCurrency = currency.trim().uppercase(Locale.US).ifEmpty { "ETB" }
+        val isSms = TransactionSource.isSmsSource(source)
+
         val cleanRef = referenceNumber.trim()
         val rawCounterparty = counterpartyName.trim()
-        // Never invent a recipient or sender name for CBE SMS / DEBIT transactions
+        // Never invent a recipient or sender name for SMS / DEBIT transactions
         val cleanCounterparty = if (rawCounterparty.isNotEmpty()) {
             rawCounterparty
-        } else if (transactionSubtype == TransactionSubtype.DEBIT || source == TransactionSource.CBE_SMS) {
+        } else if (transactionSubtype == TransactionSubtype.DEBIT || isSms) {
             ""
         } else {
             if (type == TransactionType.INCOME) "Unknown Sender" else "Unknown Recipient"
@@ -245,7 +500,7 @@ class FinanceRepository(private val db: AppDatabase) {
         }
 
         // Duplicate Check 3: Near-duplicate window for SMS/Import
-        if (source == TransactionSource.CBE_SMS || source == TransactionSource.EXCEL_IMPORT) {
+        if (isSms || source == TransactionSource.EXCEL_IMPORT) {
             val window = if (source == TransactionSource.EXCEL_IMPORT) 86_400_000L else 120_000L
             val nearDup = db.transactionDao().findNearDuplicate(
                 type = type,
@@ -254,10 +509,13 @@ class FinanceRepository(private val db: AppDatabase) {
                 timestampMillis = timestampMillis,
                 windowMillis = window
             )
-            if (nearDup != null && (cleanRef.isEmpty() || nearDup.referenceNumber == cleanRef)) {
+            if (nearDup != null &&
+                nearDup.institutionId == resolvedInstitutionId &&
+                (cleanRef.isEmpty() || nearDup.referenceNumber == cleanRef)
+            ) {
                 return@withContext SaveTransactionResult.Duplicate(
                     nearDup.id,
-                    "Duplicate transaction for $cleanCounterparty ($effectiveAmount ETB)"
+                    "Duplicate transaction for $cleanCounterparty ($effectiveAmount $resolvedCurrency)"
                 )
             }
         }
@@ -297,6 +555,21 @@ class FinanceRepository(private val db: AppDatabase) {
             }
         }
 
+        // Auto-link SMS transaction to its matching institution/account record
+        val resolvedAccountId = accountId ?: if (isSms) {
+            val ownMask = if (type == TransactionType.INCOME) {
+                destinationAccount.trim().ifEmpty { sourceAccount.trim() }
+            } else {
+                sourceAccount.trim().ifEmpty { destinationAccount.trim() }
+            }
+            findOrCreateAccountForSms(
+                institutionId = resolvedInstitutionId,
+                bankName = resolvedBankName,
+                maskedAccountNumber = ownMask,
+                currency = resolvedCurrency
+            )
+        } else null
+
         val entity = TransactionEntity(
             referenceNumber = cleanRef,
             type = type,
@@ -309,7 +582,12 @@ class FinanceRepository(private val db: AppDatabase) {
             disasterRecoveryCharge = disasterRecoveryCharge,
             sourceAccount = sourceAccount.trim(),
             destinationAccount = destinationAccount.trim(),
-            bankName = bankName.trim().ifEmpty { "CBE" },
+            bankName = resolvedBankName,
+            accountId = resolvedAccountId,
+            institutionId = resolvedInstitutionId,
+            currency = resolvedCurrency,
+            isInternalTransfer = isInternalTransfer,
+            linkedTransferId = linkedTransferId,
             counterpartyName = cleanCounterparty,
             counterpartyKey = normalizedKey,
             timestampEpochMillis = timestampMillis,
@@ -334,39 +612,93 @@ class FinanceRepository(private val db: AppDatabase) {
         )
 
         val insertedId = db.transactionDao().insert(entity)
-        val saved = entity.copy(id = insertedId)
+        var saved = entity.copy(id = insertedId)
 
-        // Synchronize authoritative CBE account balance ONLY from valid CBE SMS with explicit balance
-        if (source == TransactionSource.CBE_SMS &&
-            status != TransactionStatus.FAILED &&
-            accountBalanceAfter != null
-        ) {
-            updateAuthoritativeCbeBalanceIfNewer(
-                reportedBalance = accountBalanceAfter,
-                smsTimestampMillis = timestampMillis
-            )
+        // Synchronize per-account authoritative balance ONLY from valid bank/wallet SMS with explicit balance
+        if (isSms && status != TransactionStatus.FAILED) {
+            if (accountBalanceAfter != null) {
+                if (resolvedAccountId != null) {
+                    updateAccountAuthoritativeBalanceIfNewer(
+                        accountId = resolvedAccountId,
+                        reportedBalance = accountBalanceAfter,
+                        smsTimestampMillis = timestampMillis,
+                        balanceSource = BalanceSource.BANK_REPORTED
+                    )
+                }
+                if (resolvedInstitutionId == "cbe") {
+                    updateAuthoritativeCbeBalanceIfNewer(
+                        reportedBalance = accountBalanceAfter,
+                        smsTimestampMillis = timestampMillis
+                    )
+                }
+            } else if (resolvedAccountId != null) {
+                // Record discovery/sync time without ever inventing a fake or zero balance
+                val acct = db.accountDao().getById(resolvedAccountId)
+                if (acct != null && acct.currentBalance == null && timestampMillis > acct.lastSyncedAt) {
+                    db.accountDao().update(acct.copy(lastSyncedAt = timestampMillis))
+                }
+            }
         }
 
-        // Update counterparty directory
-        if (type == TransactionType.EXPENSE) {
-            upsertRecipientStats(cleanCounterparty, amount, timestampMillis)
-            if (updateReasonMemory && status == TransactionStatus.CONFIRMED && resolvedCategoryId != null) {
-                recordReasonMemory(
-                    recipientDisplayName = cleanCounterparty,
-                    categoryId = resolvedCategoryId,
-                    categoryName = resolvedCategoryName,
-                    subcategoryId = subcategoryId,
-                    subcategoryName = resolvedSubcategoryName,
-                    reasonText = reasonText.trim().ifEmpty {
-                        resolvedSubcategoryName.ifEmpty { resolvedCategoryName }
-                    }
-                )
+        // Detect and link internal own-account transfers (e.g., CBE -> Telebirr) to prevent double-counting
+        if (!saved.isInternalTransfer && saved.status != TransactionStatus.FAILED) {
+            saved = detectAndLinkInternalTransfer(saved)
+        }
+
+        // Update counterparty directory (skip internal transfers so own accounts don't pollute recipients)
+        if (!saved.isInternalTransfer) {
+            if (type == TransactionType.EXPENSE) {
+                upsertRecipientStats(cleanCounterparty, effectiveAmount, timestampMillis)
+                if (updateReasonMemory && status == TransactionStatus.CONFIRMED && resolvedCategoryId != null) {
+                    recordReasonMemory(
+                        recipientDisplayName = cleanCounterparty,
+                        categoryId = resolvedCategoryId,
+                        categoryName = resolvedCategoryName,
+                        subcategoryId = subcategoryId,
+                        subcategoryName = resolvedSubcategoryName,
+                        reasonText = reasonText.trim().ifEmpty {
+                            resolvedSubcategoryName.ifEmpty { resolvedCategoryName }
+                        }
+                    )
+                }
+            } else {
+                upsertSenderStats(cleanCounterparty, effectiveAmount, timestampMillis, resolvedCategoryId)
             }
-        } else {
-            upsertSenderStats(cleanCounterparty, amount, timestampMillis, resolvedCategoryId)
         }
 
         SaveTransactionResult.Inserted(saved)
+    }
+
+    private suspend fun detectAndLinkInternalTransfer(saved: TransactionEntity): TransactionEntity {
+        val oppositeType = if (saved.type == TransactionType.EXPENSE) {
+            TransactionType.INCOME
+        } else {
+            TransactionType.EXPENSE
+        }
+        val windowMillis = 15 * 60_000L
+        val candidates = db.transactionDao().findPotentialTransferCounterparts(
+            excludeId = saved.id,
+            oppositeType = oppositeType,
+            currency = saved.currency,
+            timestampMillis = saved.timestampEpochMillis,
+            windowMillis = windowMillis
+        )
+        val match = candidates.firstOrNull { candidate ->
+            if (candidate.linkedTransferId != null) return@firstOrNull false
+            val isDifferentAccount = when {
+                saved.accountId != null && candidate.accountId != null ->
+                    saved.accountId != candidate.accountId
+                else -> !saved.institutionId.equals(candidate.institutionId, ignoreCase = true)
+            }
+            if (!isDifferentAccount) return@firstOrNull false
+            val principalDiff = abs(saved.baseAmount - candidate.baseAmount)
+            val totalDiff = abs(saved.amount - candidate.amount)
+            principalDiff <= 0.05 || totalDiff <= 0.05
+        } ?: return saved
+
+        db.transactionDao().setInternalTransferLink(saved.id, true, match.id)
+        db.transactionDao().setInternalTransferLink(match.id, true, saved.id)
+        return saved.copy(isInternalTransfer = true, linkedTransferId = match.id)
     }
 
     suspend fun confirmExpenseReason(
@@ -447,9 +779,16 @@ class FinanceRepository(private val db: AppDatabase) {
     }
 
     suspend fun deleteTransaction(id: Long) = withContext(Dispatchers.IO) {
+        val existing = db.transactionDao().getById(id)
         db.transactionDao().deleteById(id)
+        if (existing?.linkedTransferId != null) {
+            db.transactionDao().setInternalTransferLink(existing.linkedTransferId, false, null)
+        }
         recomputeCounterpartyTotals()
         syncAuthoritativeCbeBalanceFromDatabase(clearIfNone = true)
+        if (existing?.accountId != null) {
+            syncAccountBalanceFromDatabase(existing.accountId)
+        }
     }
 
     suspend fun getTransactionById(id: Long): TransactionEntity? = withContext(Dispatchers.IO) {
@@ -887,6 +1226,27 @@ class FinanceRepository(private val db: AppDatabase) {
             }
         })
 
+        root.put("accounts", JSONArray().apply {
+            db.accountDao().getAllOnce().forEach { a ->
+                put(JSONObject().apply {
+                    put("id", a.id)
+                    put("institutionId", a.institutionId)
+                    put("institutionName", a.institutionName)
+                    put("institutionKind", a.institutionKind)
+                    put("nickname", a.nickname)
+                    put("maskedAccountNumber", a.maskedAccountNumber)
+                    put("accountType", a.accountType)
+                    put("currency", a.currency)
+                    if (a.currentBalance != null) put("currentBalance", a.currentBalance)
+                    put("balanceSource", a.balanceSource)
+                    put("lastSyncedAt", a.lastSyncedAt)
+                    put("includeInTotal", a.includeInTotal)
+                    put("accountStatus", a.accountStatus)
+                    put("isPrimary", a.isPrimary)
+                })
+            }
+        })
+
         root.put("transactions", JSONArray().apply {
             db.transactionDao().getAllOnce().forEach { t ->
                 put(JSONObject().apply {
@@ -902,6 +1262,10 @@ class FinanceRepository(private val db: AppDatabase) {
                     put("sourceAccount", t.sourceAccount)
                     put("destinationAccount", t.destinationAccount)
                     put("bankName", t.bankName)
+                    if (t.accountId != null) put("accountId", t.accountId)
+                    put("institutionId", t.institutionId)
+                    put("currency", t.currency)
+                    put("isInternalTransfer", t.isInternalTransfer)
                     put("counterpartyName", t.counterpartyName)
                     put("timestampEpochMillis", t.timestampEpochMillis)
                     put("ethiopianYear", t.ethiopianYear)
@@ -1033,6 +1397,35 @@ class FinanceRepository(private val db: AppDatabase) {
                 }
             }
 
+            if (replaceExisting) {
+                db.accountDao().deleteAll()
+            }
+            val accountIdRemap = mutableMapOf<Long, Long>()
+            root.optJSONArray("accounts")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val oldId = o.optLong("id", 0L)
+                    val newId = saveAccount(
+                        AccountEntity(
+                            institutionId = o.optString("institutionId", "cbe"),
+                            institutionName = o.optString("institutionName", "Commercial Bank of Ethiopia"),
+                            institutionKind = o.optString("institutionKind", InstitutionKind.BANK),
+                            nickname = o.optString("nickname", o.optString("accountLabel", "Account")),
+                            maskedAccountNumber = o.optString("maskedAccountNumber", ""),
+                            accountType = o.optString("accountType", AccountType.SAVINGS),
+                            currency = o.optString("currency", "ETB"),
+                            currentBalance = if (o.has("currentBalance") && !o.isNull("currentBalance")) o.optDouble("currentBalance") else null,
+                            balanceSource = o.optString("balanceSource", BalanceSource.UNKNOWN),
+                            lastSyncedAt = o.optLong("lastSyncedAt", 0L),
+                            includeInTotal = o.optBoolean("includeInTotal", true),
+                            accountStatus = o.optString("accountStatus", o.optString("status", AccountStatus.ACTIVE)),
+                            isPrimary = o.optBoolean("isPrimary", false)
+                        )
+                    )
+                    if (oldId > 0L) accountIdRemap[oldId] = newId
+                }
+            }
+
             var txCount = 0
             root.optJSONArray("transactions")?.let { arr ->
                 for (i in 0 until arr.length()) {
@@ -1052,6 +1445,12 @@ class FinanceRepository(private val db: AppDatabase) {
                     } else null
 
                     val txAmount = o.optDouble("amount", 0.0)
+                    val oldAccId = if (o.has("accountId") && !o.isNull("accountId")) o.optLong("accountId") else null
+                    val mappedAccId = oldAccId?.let { accountIdRemap[it] }
+                    val bankName = o.optString("bankName", "CBE")
+                    val instId = o.optString("institutionId", "").ifBlank {
+                        EthiopianInstitutionDirectory.inferInstitutionId(bankName)
+                    }
                     val res = recordTransaction(
                         type = type,
                         amount = txAmount,
@@ -1079,8 +1478,12 @@ class FinanceRepository(private val db: AppDatabase) {
                         disasterRecoveryCharge = o.optDouble("disasterRecoveryCharge", 0.0),
                         sourceAccount = o.optString("sourceAccount", ""),
                         destinationAccount = o.optString("destinationAccount", ""),
-                        bankName = o.optString("bankName", "CBE"),
-                        transactionSubtype = o.optString("transactionSubtype", TransactionSubtype.TRANSFER)
+                        bankName = bankName,
+                        transactionSubtype = o.optString("transactionSubtype", TransactionSubtype.TRANSFER),
+                        accountId = mappedAccId,
+                        institutionId = instId,
+                        currency = o.optString("currency", "ETB"),
+                        isInternalTransfer = o.optBoolean("isInternalTransfer", false)
                     )
                     if (res is SaveTransactionResult.Inserted) txCount++
                 }
@@ -1175,6 +1578,11 @@ class FinanceRepository(private val db: AppDatabase) {
         fun normalizeKey(raw: String): String =
             raw.trim().lowercase(Locale.US).replace("\\s+".toRegex(), " ")
 
+        fun extractLastFourDigits(accountMask: String): String? {
+            val digits = accountMask.filter { it.isDigit() }
+            return if (digits.length >= 4) digits.takeLast(4) else null
+        }
+
         /**
          * Single authoritative source of truth for the current CBE account balance across all
          * screens (Dashboard, Transaction History, Analytics, and Excel Reports).
@@ -1188,7 +1596,8 @@ class FinanceRepository(private val db: AppDatabase) {
                 .asSequence()
                 .filter {
                     it.status != TransactionStatus.FAILED &&
-                        it.source == TransactionSource.CBE_SMS &&
+                        (it.source == TransactionSource.CBE_SMS ||
+                            (it.source == TransactionSource.BANK_SMS && it.institutionId == "cbe")) &&
                         it.accountBalanceAfter != null
                 }
                 .maxWithOrNull(compareBy<TransactionEntity> { it.timestampEpochMillis }.thenBy { it.id })

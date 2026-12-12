@@ -32,6 +32,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.data.db.AccountEntity
 import com.example.data.db.ExpenseCategoryEntity
 import com.example.data.db.IncomeCategoryEntity
 import com.example.data.db.TransactionEntity
@@ -39,7 +40,7 @@ import com.example.data.db.TransactionSource
 import com.example.data.db.TransactionStatus
 import com.example.data.db.TransactionType
 import com.example.data.db.UserPreferenceEntity
-import com.example.data.repository.FinanceRepository
+import com.example.domain.PortfolioSummary
 import com.example.ui.components.EmptyStateCard
 import com.example.ui.components.SectionCard
 import com.example.ui.components.TransactionRowItem
@@ -48,16 +49,12 @@ import com.example.ui.theme.CoralExpense
 import com.example.ui.theme.EmeraldIncome
 import com.example.ui.theme.MonoFontFamily
 
-/**
- * Unified Ledger screen that cleanly serves:
- * - All Transactions (mode = null)
- * - Dedicated Income Management screen (mode = TransactionType.INCOME)
- * - Dedicated Expenses Management screen (mode = TransactionType.EXPENSE)
- */
 @Composable
 fun TransactionsScreen(
     fixedTypeFilter: String? = null,
     title: String = "Transactions Ledger",
+    accounts: List<AccountEntity> = emptyList(),
+    portfolio: PortfolioSummary = PortfolioSummary(),
     transactions: List<TransactionEntity>,
     incomeCategories: List<IncomeCategoryEntity>,
     expenseCategories: List<ExpenseCategoryEntity>,
@@ -71,19 +68,31 @@ fun TransactionsScreen(
     var selectedSource by remember { mutableStateOf<String?>(null) }
     var selectedStatus by remember { mutableStateOf<String?>(null) }
     var selectedCategory by remember { mutableStateOf<String?>(null) }
+    var selectedAccountId by remember { mutableStateOf<Long?>(null) }
+    var onlyInternalTransfers by remember { mutableStateOf(false) }
 
     val filtered = remember(
-        transactions, searchQuery, selectedType, selectedSource, selectedStatus, selectedCategory
+        transactions, searchQuery, selectedType, selectedSource, selectedStatus,
+        selectedCategory, selectedAccountId, onlyInternalTransfers
     ) {
         transactions.filter { tx ->
             if (tx.status == TransactionStatus.FAILED) return@filter false
+            if (onlyInternalTransfers && !tx.isInternalTransfer) return@filter false
+            if (selectedAccountId != null && tx.accountId != selectedAccountId) return@filter false
             if (selectedType != null && tx.type != selectedType) return@filter false
-            if (selectedSource != null && tx.source != selectedSource) return@filter false
+            if (selectedSource != null) {
+                if (selectedSource == "SMS_ALL") {
+                    if (!TransactionSource.isSmsSource(tx.source)) return@filter false
+                } else if (tx.source != selectedSource) {
+                    return@filter false
+                }
+            }
             if (selectedStatus != null && tx.status != selectedStatus) return@filter false
             if (selectedCategory != null && tx.categoryNameSnapshot != selectedCategory) return@filter false
             if (searchQuery.isNotBlank()) {
                 val q = searchQuery.trim()
                 val matches = tx.counterpartyName.contains(q, ignoreCase = true) ||
+                    tx.bankName.contains(q, ignoreCase = true) ||
                     tx.categoryNameSnapshot.contains(q, ignoreCase = true) ||
                     tx.subcategoryNameSnapshot.contains(q, ignoreCase = true) ||
                     tx.reasonText.contains(q, ignoreCase = true) ||
@@ -95,10 +104,20 @@ fun TransactionsScreen(
         }
     }
 
-    val totalIn = remember(filtered) { filtered.filter { it.type == TransactionType.INCOME }.sumOf { it.amount } }
-    val totalOut = remember(filtered) { filtered.filter { it.type == TransactionType.EXPENSE }.sumOf { it.amount } }
-    val authoritativeCbeBalance = remember(preferences, transactions) {
-        FinanceRepository.resolveAuthoritativeCbeBalance(preferences, transactions)
+    val externalFiltered = remember(filtered) { filtered.filter { !it.isInternalTransfer } }
+    val totalIn = remember(externalFiltered) { externalFiltered.filter { it.type == TransactionType.INCOME }.sumOf { it.amount } }
+    val totalOut = remember(externalFiltered) { externalFiltered.filter { it.type == TransactionType.EXPENSE }.sumOf { it.amount } }
+
+    val selectedAccount = remember(accounts, selectedAccountId) {
+        accounts.firstOrNull { it.id == selectedAccountId }
+    }
+    val summaryBalanceText = remember(selectedAccount, portfolio, preferences.currencyCode) {
+        when {
+            selectedAccount != null ->
+                selectedAccount.currentBalance?.let { formatCurrency(it, selectedAccount.currency) } ?: "—"
+            else ->
+                portfolio.primaryCurrencyTotal(preferences.currencyCode)?.let { formatCurrency(it.totalBalance, it.currency) } ?: "—"
+        }
     }
 
     Scaffold(
@@ -138,9 +157,9 @@ fun TransactionsScreen(
                     ) {
                         if (fixedTypeFilter != TransactionType.EXPENSE) {
                             Column {
-                                Text("Total Income", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text("Income", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 Text(
-                                    formatCurrency(totalIn, preferences.currencyCode),
+                                    formatCurrency(totalIn, selectedAccount?.currency ?: preferences.currencyCode),
                                     style = MaterialTheme.typography.titleMedium.copy(fontFamily = MonoFontFamily),
                                     color = EmeraldIncome,
                                     fontWeight = FontWeight.Bold
@@ -149,9 +168,9 @@ fun TransactionsScreen(
                         }
                         if (fixedTypeFilter != TransactionType.INCOME) {
                             Column {
-                                Text("Total Expenses", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text("Expenses", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 Text(
-                                    formatCurrency(totalOut, preferences.currencyCode),
+                                    formatCurrency(totalOut, selectedAccount?.currency ?: preferences.currencyCode),
                                     style = MaterialTheme.typography.titleMedium.copy(fontFamily = MonoFontFamily),
                                     color = CoralExpense,
                                     fontWeight = FontWeight.Bold
@@ -160,12 +179,16 @@ fun TransactionsScreen(
                         }
                         if (fixedTypeFilter == null) {
                             Column {
-                                Text("CBE Balance", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 Text(
-                                    authoritativeCbeBalance?.let { formatCurrency(it, preferences.currencyCode) } ?: "—",
+                                    selectedAccount?.institutionName?.take(14) ?: "Total Balance",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    summaryBalanceText,
                                     style = MaterialTheme.typography.titleMedium.copy(fontFamily = MonoFontFamily),
                                     fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.testTag("ledger_cbe_balance")
+                                    modifier = Modifier.testTag("ledger_balance_value")
                                 )
                             }
                         }
@@ -178,11 +201,33 @@ fun TransactionsScreen(
                 OutlinedTextField(
                     value = searchQuery,
                     onValueChange = { searchQuery = it },
-                    placeholder = { Text("Search recipient, sender, category, ref...") },
+                    placeholder = { Text("Search bank, wallet, recipient, category, ref...") },
                     leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth().testTag("ledger_search_input")
                 )
+            }
+
+            // Bank / Wallet Account Filter Chips
+            if (accounts.isNotEmpty()) {
+                item {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        item {
+                            FilterChip(
+                                selected = selectedAccountId == null,
+                                onClick = { selectedAccountId = null },
+                                label = { Text("All Accounts") }
+                            )
+                        }
+                        items(accounts, key = { it.id }) { acct ->
+                            FilterChip(
+                                selected = selectedAccountId == acct.id,
+                                onClick = { selectedAccountId = if (selectedAccountId == acct.id) null else acct.id },
+                                label = { Text("${acct.institutionName.take(16)} (${acct.currency})") }
+                            )
+                        }
+                    }
+                }
             }
 
             // Type / Status / Source Filter Chips
@@ -222,11 +267,18 @@ fun TransactionsScreen(
                     }
                     item {
                         FilterChip(
-                            selected = selectedSource == TransactionSource.CBE_SMS,
+                            selected = onlyInternalTransfers,
+                            onClick = { onlyInternalTransfers = !onlyInternalTransfers },
+                            label = { Text("Internal Transfers") }
+                        )
+                    }
+                    item {
+                        FilterChip(
+                            selected = selectedSource == "SMS_ALL",
                             onClick = {
-                                selectedSource = if (selectedSource == TransactionSource.CBE_SMS) null else TransactionSource.CBE_SMS
+                                selectedSource = if (selectedSource == "SMS_ALL") null else "SMS_ALL"
                             },
-                            label = { Text("CBE SMS") }
+                            label = { Text("Bank/Wallet SMS") }
                         )
                     }
                     item {
@@ -283,7 +335,7 @@ fun TransactionsScreen(
                         calendarSystem = preferences.calendarSystem,
                         currencyCode = preferences.currencyCode,
                         onClick = { onEditTransaction(tx) },
-                        onConfirmReasonClick = if (tx.status == TransactionStatus.PENDING_REASON && tx.type == TransactionType.EXPENSE) {
+                        onConfirmReasonClick = if (tx.status == TransactionStatus.PENDING_REASON && tx.type == TransactionType.EXPENSE && !tx.isInternalTransfer) {
                             { onConfirmReason(tx) }
                         } else null
                     )

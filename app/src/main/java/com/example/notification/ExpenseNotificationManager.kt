@@ -97,11 +97,13 @@ class ExpenseNotificationManager(private val context: Context) {
         val hasRecipient = transaction.counterpartyName.isNotBlank()
         val isDebitWithoutRecipient = !hasRecipient && transaction.transactionSubtype == TransactionSubtype.DEBIT
         val displayLabel = transaction.displayCounterpartyName
+        val bankLabel = transaction.bankName.ifBlank { "Bank" }
+        val currency = transaction.currency.ifBlank { "ETB" }
 
         val title = if (isDebitWithoutRecipient) {
-            "CBE Debit: $amountFormatted ETB"
+            "$bankLabel Debit: $amountFormatted $currency"
         } else {
-            "CBE Outgoing: $amountFormatted ETB"
+            "$bankLabel Outgoing: $amountFormatted $currency"
         }
         val bodyText = buildString {
             if (hasRecipient) {
@@ -110,7 +112,7 @@ class ExpenseNotificationManager(private val context: Context) {
                 append(displayLabel)
             }
             if (totalFees > 0.0) {
-                append(" (Total: $amountFormatted ETB incl. ${formatter.format(totalFees)} ETB fees)")
+                append(" (Total: $amountFormatted $currency incl. ${formatter.format(totalFees)} $currency fees)")
             }
             if (topSuggestion != null) {
                 append("\nSuggested reason: ${topSuggestion.categoryName}")

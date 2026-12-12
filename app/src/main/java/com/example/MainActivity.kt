@@ -14,15 +14,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.outlined.AccountBalance
 import androidx.compose.material.icons.outlined.Analytics
 import androidx.compose.material.icons.outlined.Dashboard
 import androidx.compose.material.icons.outlined.GridView
-import androidx.compose.material.icons.outlined.HomeWork
 import androidx.compose.material.icons.outlined.ReceiptLong
+import androidx.compose.material.icons.rounded.AccountBalance
 import androidx.compose.material.icons.rounded.Analytics
 import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.GridView
-import androidx.compose.material.icons.rounded.HomeWork
 import androidx.compose.material.icons.rounded.ReceiptLong
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -62,6 +62,7 @@ import com.example.notification.ExpenseNotificationManager
 import com.example.ui.MainViewModel
 import com.example.ui.components.AddEditTransactionDialog
 import com.example.ui.components.ConfirmExpenseReasonDialog
+import com.example.ui.screens.AccountsScreen
 import com.example.ui.screens.AnalyticsScreen
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.ExpenseCategoriesScreen
@@ -73,10 +74,11 @@ import com.example.ui.screens.ReportsAndExportScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SmsHubScreen
 import com.example.ui.screens.TransactionsScreen
-import com.example.ui.theme.CbeMoneyTrackerTheme
+import com.example.ui.theme.BirrFlowTheme
 
 object AppRoutes {
     const val DASHBOARD = "dashboard"
+    const val ACCOUNTS = "accounts"
     const val TRANSACTIONS = "transactions"
     const val RENTALS = "rentals"
     const val ANALYTICS = "analytics"
@@ -100,8 +102,8 @@ private data class TopNavItem(
 
 private val PrimaryTabs = listOf(
     TopNavItem(AppRoutes.DASHBOARD, "Home", Icons.Rounded.Dashboard, Icons.Outlined.Dashboard),
+    TopNavItem(AppRoutes.ACCOUNTS, "Accounts", Icons.Rounded.AccountBalance, Icons.Outlined.AccountBalance),
     TopNavItem(AppRoutes.TRANSACTIONS, "Ledger", Icons.Rounded.ReceiptLong, Icons.Outlined.ReceiptLong),
-    TopNavItem(AppRoutes.RENTALS, "Rentals", Icons.Rounded.HomeWork, Icons.Outlined.HomeWork),
     TopNavItem(AppRoutes.ANALYTICS, "Analytics", Icons.Rounded.Analytics, Icons.Outlined.Analytics),
     TopNavItem(AppRoutes.MORE, "Hub", Icons.Rounded.GridView, Icons.Outlined.GridView)
 )
@@ -118,8 +120,8 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val prefs by viewModel.preferences.collectAsStateWithLifecycle()
-            CbeMoneyTrackerTheme(themeMode = prefs.themeMode) {
-                CbeMoneyTrackerRoot(
+            BirrFlowTheme(themeMode = prefs.themeMode) {
+                BirrFlowRoot(
                     viewModel = viewModel,
                     requestedTab = pendingOpenTab.value,
                     onConsumeRequestedTab = { pendingOpenTab.value = null }
@@ -148,7 +150,7 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun CbeMoneyTrackerRoot(
+private fun BirrFlowRoot(
     viewModel: MainViewModel,
     requestedTab: String?,
     onConsumeRequestedTab: () -> Unit
@@ -157,6 +159,8 @@ private fun CbeMoneyTrackerRoot(
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: AppRoutes.DASHBOARD
 
+    val accounts by viewModel.accounts.collectAsStateWithLifecycle()
+    val portfolio by viewModel.portfolioSummary.collectAsStateWithLifecycle()
     val transactions by viewModel.transactions.collectAsStateWithLifecycle()
     val pendingExpenses by viewModel.pendingExpenses.collectAsStateWithLifecycle()
     val incomeCategories by viewModel.incomeCategories.collectAsStateWithLifecycle()
@@ -179,6 +183,10 @@ private fun CbeMoneyTrackerRoot(
     var showAddTxDialog by remember { mutableStateOf(false) }
     var addTxDefaultType by remember { mutableStateOf(TransactionType.EXPENSE) }
     var editingTx by remember { mutableStateOf<TransactionEntity?>(null) }
+
+    LaunchedEffect(Unit) {
+        viewModel.runIncrementalAutoDiscoveryIfNeeded()
+    }
 
     LaunchedEffect(statusBanner) {
         statusBanner?.let { msg ->
@@ -245,6 +253,7 @@ private fun CbeMoneyTrackerRoot(
                             title = {
                                 Text(
                                     text = when (currentRoute) {
+                                        AppRoutes.RENTALS -> "Rental Management"
                                         AppRoutes.INCOME -> "Income Management"
                                         AppRoutes.EXPENSES -> "Expenses Management"
                                         AppRoutes.RECIPIENTS -> "Recipients & Smart Memory"
@@ -252,8 +261,8 @@ private fun CbeMoneyTrackerRoot(
                                         AppRoutes.INCOME_CATEGORIES -> "Income Categories"
                                         AppRoutes.REPORTS -> "Reports & Excel Export"
                                         AppRoutes.SETTINGS -> "Settings"
-                                        AppRoutes.SMS_HUB -> "CBE SMS Tracking"
-                                        else -> "CBE Money Tracker"
+                                        AppRoutes.SMS_HUB -> "Bank & Wallet SMS Sync"
+                                        else -> "BirrFlow"
                                     }
                                 )
                             },
@@ -305,6 +314,8 @@ private fun CbeMoneyTrackerRoot(
                 ) {
                     composable(AppRoutes.DASHBOARD) {
                         DashboardScreen(
+                            accounts = accounts,
+                            portfolio = portfolio,
                             transactions = transactions,
                             pendingExpenses = pendingExpenses,
                             preferences = preferences,
@@ -312,6 +323,7 @@ private fun CbeMoneyTrackerRoot(
                                 addTxDefaultType = TransactionType.EXPENSE
                                 showAddTxDialog = true
                             },
+                            onOpenAccounts = { navigateTopTab(AppRoutes.ACCOUNTS) },
                             onOpenSmsHub = { navController.navigate(AppRoutes.SMS_HUB) },
                             onOpenReports = { navController.navigate(AppRoutes.REPORTS) },
                             onOpenTransactions = { navigateTopTab(AppRoutes.TRANSACTIONS) },
@@ -329,10 +341,29 @@ private fun CbeMoneyTrackerRoot(
                         )
                     }
 
+                    composable(AppRoutes.ACCOUNTS) {
+                        AccountsScreen(
+                            accounts = accounts,
+                            portfolio = portfolio,
+                            preferences = preferences,
+                            isBusy = isBusy,
+                            onScanInbox = viewModel::scanDeviceSmsInbox,
+                            onOpenSmsHub = { navController.navigate(AppRoutes.SMS_HUB) },
+                            onSaveAccount = viewModel::saveAccount,
+                            onUpdateManualBalance = viewModel::updateManualAccountBalance,
+                            onToggleIncludeInTotal = viewModel::setAccountIncludedInTotal,
+                            onToggleStatus = viewModel::setAccountStatus,
+                            onSetPrimary = viewModel::setPrimaryAccount,
+                            onDeleteAccount = viewModel::deleteAccountKeepingTransactions
+                        )
+                    }
+
                     composable(AppRoutes.TRANSACTIONS) {
                         TransactionsScreen(
                             fixedTypeFilter = null,
                             title = "All Transactions",
+                            accounts = accounts,
+                            portfolio = portfolio,
                             transactions = transactions,
                             incomeCategories = incomeCategories,
                             expenseCategories = expenseCategories,
@@ -350,6 +381,8 @@ private fun CbeMoneyTrackerRoot(
                         TransactionsScreen(
                             fixedTypeFilter = TransactionType.INCOME,
                             title = "Income • ገቢ",
+                            accounts = accounts,
+                            portfolio = portfolio,
                             transactions = transactions,
                             incomeCategories = incomeCategories,
                             expenseCategories = expenseCategories,
@@ -367,6 +400,8 @@ private fun CbeMoneyTrackerRoot(
                         TransactionsScreen(
                             fixedTypeFilter = TransactionType.EXPENSE,
                             title = "Expenses • ወጪ",
+                            accounts = accounts,
+                            portfolio = portfolio,
                             transactions = transactions,
                             incomeCategories = incomeCategories,
                             expenseCategories = expenseCategories,
@@ -394,17 +429,27 @@ private fun CbeMoneyTrackerRoot(
 
                     composable(AppRoutes.ANALYTICS) {
                         AnalyticsScreen(
+                            accounts = accounts,
+                            portfolio = portfolio,
                             transactions = transactions,
                             expenseCategories = expenseCategories,
                             incomeCategories = incomeCategories,
-                            preferences = preferences
+                            preferences = preferences,
+                            onEditTransaction = { editingTx = it }
                         )
                     }
 
                     composable(AppRoutes.MORE) {
                         MoreHubScreen(
                             pendingExpenseCount = pendingExpenses.size,
-                            onNavigate = { route -> navController.navigate(route) }
+                            accountCount = accounts.size,
+                            onNavigate = { route ->
+                                if (PrimaryTabs.any { it.route == route }) {
+                                    navigateTopTab(route)
+                                } else {
+                                    navController.navigate(route)
+                                }
+                            }
                         )
                     }
 
@@ -466,11 +511,12 @@ private fun CbeMoneyTrackerRoot(
 
                     composable(AppRoutes.SMS_HUB) {
                         SmsHubScreen(
+                            accounts = accounts,
                             preferences = preferences,
                             isBusy = isBusy,
                             onToggleAutoDetect = viewModel::setSmsAutoDetect,
                             onToggleNotifications = viewModel::setNotificationsEnabled,
-                            onScanInbox = viewModel::scanDeviceSmsInbox,
+                            onScanInbox = { viewModel.scanDeviceSmsInbox(forceFullScan = true) },
                             onProcessManualSms = { sender, body ->
                                 viewModel.processManualSms(sender, body, triggerNotification = true)
                             }
@@ -494,14 +540,14 @@ private fun CbeMoneyTrackerRoot(
         }
     }
 
-    // Global Smart Expense Reason Confirmation Dialog (works from Notification tap, Dashboard, or Ledger)
+    // Global Smart Expense Reason Confirmation Dialog
     activeReasonTx?.let { tx ->
         ConfirmExpenseReasonDialog(
             transaction = tx,
             suggestions = activeReasonSuggestions,
             expenseCategories = expenseCategories,
             expenseSubcategories = expenseSubcategories,
-            currencyCode = preferences.currencyCode,
+            currencyCode = tx.currency.ifBlank { preferences.currencyCode },
             onDismiss = viewModel::dismissReasonSelection,
             onConfirm = { catId, subId, reasonText, notes, manualRecipient ->
                 viewModel.confirmExpenseReason(tx.id, catId, subId, reasonText, notes, manualRecipient)
@@ -514,6 +560,7 @@ private fun CbeMoneyTrackerRoot(
         AddEditTransactionDialog(
             initialType = addTxDefaultType,
             existing = editingTx,
+            accounts = accounts,
             incomeCategories = incomeCategories,
             expenseCategories = expenseCategories,
             expenseSubcategories = expenseSubcategories,
@@ -524,12 +571,12 @@ private fun CbeMoneyTrackerRoot(
                     editingTx = null
                 }
             },
-            onSave = { type, amount, counterparty, catId, subId, reason, notes, ref ->
+            onSave = { type, amount, counterparty, catId, subId, reason, notes, ref, accountId, isInternal ->
                 val cur = editingTx
                 if (cur == null) {
-                    viewModel.addManualTransaction(type, amount, counterparty, catId, subId, reason, notes, ref)
+                    viewModel.addManualTransaction(type, amount, counterparty, catId, subId, reason, notes, ref, accountId, isInternal)
                 } else {
-                    viewModel.updateExistingTransaction(cur, type, amount, counterparty, catId, subId, reason, notes, ref)
+                    viewModel.updateExistingTransaction(cur, type, amount, counterparty, catId, subId, reason, notes, ref, accountId, isInternal)
                 }
                 showAddTxDialog = false
                 editingTx = null

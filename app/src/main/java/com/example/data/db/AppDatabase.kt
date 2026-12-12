@@ -10,6 +10,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 @Database(
     entities = [
         TransactionEntity::class,
+        AccountEntity::class,
         IncomeCategoryEntity::class,
         ExpenseCategoryEntity::class,
         ExpenseSubcategoryEntity::class,
@@ -21,11 +22,12 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ReportRecordEntity::class,
         UserPreferenceEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun transactionDao(): TransactionDao
+    abstract fun accountDao(): AccountDao
     abstract fun incomeCategoryDao(): IncomeCategoryDao
     abstract fun expenseCategoryDao(): ExpenseCategoryDao
     abstract fun expenseSubcategoryDao(): ExpenseSubcategoryDao
@@ -95,7 +97,137 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
-        val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // 1. Create multi-bank & digital wallet accounts table
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `accounts` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `institutionId` TEXT NOT NULL,
+                        `institutionName` TEXT NOT NULL,
+                        `institutionKind` TEXT NOT NULL,
+                        `nickname` TEXT NOT NULL,
+                        `accountType` TEXT NOT NULL,
+                        `maskedAccountNumber` TEXT NOT NULL,
+                        `currentBalance` REAL,
+                        `currency` TEXT NOT NULL,
+                        `balanceSource` TEXT NOT NULL,
+                        `lastSyncedAt` INTEGER NOT NULL,
+                        `accountStatus` TEXT NOT NULL,
+                        `includeInTotal` INTEGER NOT NULL,
+                        `isPrimary` INTEGER NOT NULL,
+                        `openingBalance` REAL NOT NULL,
+                        `createdAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_accounts_institutionId` ON `accounts` (`institutionId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_accounts_institutionKind` ON `accounts` (`institutionKind`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_accounts_accountStatus` ON `accounts` (`accountStatus`)")
+
+                // 2. Extend transactions table cleanly (preserving 100% of existing rows)
+                db.execSQL("ALTER TABLE transactions ADD COLUMN accountId INTEGER DEFAULT NULL")
+                db.execSQL("ALTER TABLE transactions ADD COLUMN institutionId TEXT NOT NULL DEFAULT 'cbe'")
+                db.execSQL("ALTER TABLE transactions ADD COLUMN currency TEXT NOT NULL DEFAULT 'ETB'")
+                db.execSQL("ALTER TABLE transactions ADD COLUMN isInternalTransfer INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE transactions ADD COLUMN linkedTransferId INTEGER DEFAULT NULL")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_transactions_accountId` ON `transactions` (`accountId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_transactions_institutionId` ON `transactions` (`institutionId`)")
+
+                // 3. Migrate existing CBE transactions / authoritative balance into a real primary CBE account
+                //    ONLY if the user already has real CBE data (fresh empty DB stays completely empty).
+                var existingCbeCount = 0
+                db.query("SELECT COUNT(*) FROM transactions WHERE bankName = 'CBE' OR source = 'CBE_SMS'").use { c ->
+                    if (c.moveToFirst()) existingCbeCount = c.getInt(0)
+                }
+
+                var latestBal: Double? = null
+                var latestTs = 0L
+                db.query("SELECT latestCbeBalance, latestCbeBalanceTimestamp FROM user_preferences WHERE id = 1").use { c ->
+                    if (c.moveToFirst()) {
+                        if (!c.isNull(0)) latestBal = c.getDouble(0)
+                        latestTs = c.getLong(1)
+                    }
+                }
+                if (latestBal == null) {
+                    db.query(
+                        """
+                        SELECT accountBalanceAfter, timestampEpochMillis FROM transactions
+                        WHERE status != 'FAILED'
+                          AND source = 'CBE_SMS'
+                          AND accountBalanceAfter IS NOT NULL
+                        ORDER BY timestampEpochMillis DESC, id DESC
+                        LIMIT 1
+                        """.trimIndent()
+                    ).use { c ->
+                        if (c.moveToFirst()) {
+                            latestBal = c.getDouble(0)
+                            latestTs = c.getLong(1)
+                        }
+                    }
+                }
+
+                if (existingCbeCount > 0 || latestBal != null) {
+                    var maskedAcct = ""
+                    db.query(
+                        """
+                        SELECT CASE
+                            WHEN type = 'EXPENSE' AND sourceAccount != '' THEN sourceAccount
+                            WHEN type = 'INCOME' AND destinationAccount != '' THEN destinationAccount
+                            ELSE ''
+                        END AS acct
+                        FROM transactions
+                        WHERE source = 'CBE_SMS'
+                        ORDER BY timestampEpochMillis DESC, id DESC
+                        LIMIT 1
+                        """.trimIndent()
+                    ).use { c ->
+                        if (c.moveToFirst()) maskedAcct = c.getString(0).orEmpty()
+                    }
+
+                    val balSource = if (latestBal != null) BalanceSource.BANK_REPORTED else BalanceSource.UNKNOWN
+                    val now = System.currentTimeMillis()
+                    db.execSQL(
+                        """
+                        INSERT INTO accounts (
+                            institutionId, institutionName, institutionKind, nickname, accountType,
+                            maskedAccountNumber, currentBalance, currency, balanceSource, lastSyncedAt,
+                            accountStatus, includeInTotal, isPrimary, openingBalance, createdAt
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """.trimIndent(),
+                        arrayOf<Any?>(
+                            "cbe",
+                            "Commercial Bank of Ethiopia",
+                            "BANK",
+                            "CBE Primary Account",
+                            AccountType.SAVINGS,
+                            maskedAcct,
+                            latestBal,
+                            "ETB",
+                            balSource,
+                            latestTs,
+                            AccountStatus.ACTIVE,
+                            1,
+                            1,
+                            0.0,
+                            now
+                        )
+                    )
+                    db.query("SELECT last_insert_rowid()").use { c ->
+                        if (c.moveToFirst()) {
+                            val acctId = c.getLong(0)
+                            db.execSQL(
+                                "UPDATE transactions SET accountId = ?, institutionId = 'cbe' WHERE bankName = 'CBE' OR source = 'CBE_SMS'",
+                                arrayOf<Any>(acctId)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
 
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
@@ -132,7 +264,7 @@ abstract class AppDatabase : RoomDatabase() {
                     """
                     INSERT OR IGNORE INTO user_preferences
                     (id, themeMode, calendarSystem, language, currencyCode, openingTrackedBalance, smsAutoDetectEnabled, notificationsEnabled, lastSmsSyncMillis, latestCbeBalance, latestCbeBalanceTimestamp)
-                    VALUES (1, 'DARK', 'ETHIOPIAN', 'BILINGUAL', 'ETB', 0.0, 1, 1, 0, NULL, 0)
+                    VALUES (1, 'SYSTEM', 'ETHIOPIAN', 'BILINGUAL', 'ETB', 0.0, 1, 1, 0, NULL, 0)
                     """.trimIndent()
                 )
 

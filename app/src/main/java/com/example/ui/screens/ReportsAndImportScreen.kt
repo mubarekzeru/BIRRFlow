@@ -122,7 +122,7 @@ fun ReportsAndExportScreen(
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             putExtra(Intent.EXTRA_STREAM, contentUri)
-            putExtra(Intent.EXTRA_SUBJECT, "CBE Money Tracker Excel Report")
+            putExtra(Intent.EXTRA_SUBJECT, "BirrFlow Excel Report")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         context.startActivity(Intent.createChooser(intent, "Share Excel Report"))
