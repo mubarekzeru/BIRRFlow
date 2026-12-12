@@ -233,7 +233,8 @@ data class TransactionEntity(
     val institutionId: String = "cbe",
     val currency: String = "ETB",
     val isInternalTransfer: Boolean = false,
-    val linkedTransferId: Long? = null
+    val linkedTransferId: Long? = null,
+    val reasonSkippedAt: Long = 0L
 ) {
     val displayCounterpartyName: String
         get() = counterpartyName.trim().ifEmpty {
@@ -245,6 +246,15 @@ data class TransactionEntity(
                 else -> "$instLabel Incoming Transfer"
             }
         }
+
+    val hasSavedReason: Boolean
+        get() = status == TransactionStatus.CONFIRMED &&
+            (categoryId != null || reasonText.isNotBlank() || isInternalTransfer)
+
+    val needsReason: Boolean
+        get() = status == TransactionStatus.PENDING_REASON &&
+            !isInternalTransfer &&
+            !hasSavedReason
 }
 
 // 1b. Multi-Bank & Digital Wallet Accounts
@@ -462,5 +472,7 @@ data class UserPreferenceEntity(
     val notificationsEnabled: Boolean = true,
     val lastSmsSyncMillis: Long = 0L,
     val latestCbeBalance: Double? = null,
-    val latestCbeBalanceTimestamp: Long = 0L
+    val latestCbeBalanceTimestamp: Long = 0L,
+    val hasCompletedReasonOnboarding: Boolean = false,
+    val askTransactionReasonEnabled: Boolean = true
 )

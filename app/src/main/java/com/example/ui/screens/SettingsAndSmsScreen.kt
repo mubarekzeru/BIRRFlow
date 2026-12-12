@@ -106,10 +106,20 @@ fun MoreHubScreen(
 
         item {
             HubNavCard(
+                icon = Icons.Rounded.CheckCircle,
+                accent = AmberPending,
+                title = "Pending Transaction Reasons",
+                subtitle = "Review uncategorized incoming & outgoing transactions one at a time or in batches",
+                badge = if (pendingExpenseCount > 0) "$pendingExpenseCount pending" else "All done",
+                onClick = { onNavigate("pending_reasons") }
+            )
+        }
+        item {
+            HubNavCard(
                 icon = Icons.Rounded.AccountBalance,
                 accent = ElectricBlueBright,
-                title = "Banks & Digital Wallets Directory",
-                subtitle = "Manage accounts across ${EthiopianInstitutionDirectory.BANKS.size} NBE banks & ${EthiopianInstitutionDirectory.WALLETS.size} Ethiopian wallets",
+                title = "My Discovered Banks & Wallets",
+                subtitle = "View accounts automatically detected from your device SMS",
                 badge = if (accountCount > 0) "$accountCount active" else null,
                 onClick = { onNavigate("accounts") }
             )
@@ -119,8 +129,7 @@ fun MoreHubScreen(
                 icon = Icons.Rounded.Sms,
                 accent = ElectricBlueBright,
                 title = "Bank & Wallet SMS Auto-Tracking",
-                subtitle = "Local SMS sync for CBE, Telebirr, CBE Birr, M-PESA, Awash, Dashen & BoA",
-                badge = if (pendingExpenseCount > 0) "$pendingExpenseCount pending" else null,
+                subtitle = "Local SMS sync for discovered Ethiopian banks and digital wallets",
                 onClick = { onNavigate("sms_hub") }
             )
         }
@@ -255,6 +264,7 @@ fun SmsHubScreen(
     isBusy: Boolean,
     onToggleAutoDetect: (Boolean) -> Unit,
     onToggleNotifications: (Boolean) -> Unit,
+    onToggleAskReasons: (Boolean) -> Unit = {},
     onScanInbox: () -> Unit,
     onProcessManualSms: (sender: String, body: String) -> Unit
 ) {
@@ -399,8 +409,16 @@ fun SmsHubScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Expense reason notifications", style = MaterialTheme.typography.bodyMedium)
+                        Text("Transaction reason notifications", style = MaterialTheme.typography.bodyMedium)
                         Switch(checked = preferences.notificationsEnabled, onCheckedChange = onToggleNotifications)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Ask reasons for new incoming & outgoing SMS", style = MaterialTheme.typography.bodyMedium)
+                        Switch(checked = preferences.askTransactionReasonEnabled, onCheckedChange = onToggleAskReasons)
                     }
                 }
             }

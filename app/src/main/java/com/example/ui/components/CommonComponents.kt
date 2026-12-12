@@ -68,6 +68,7 @@ import com.example.data.db.TransactionSource
 import com.example.data.db.TransactionStatus
 import com.example.data.db.TransactionType
 import com.example.data.repository.SuggestedReason
+import com.example.domain.TransactionReasonSuggestion
 import com.example.ui.theme.AmberPending
 import com.example.ui.theme.CoralExpense
 import com.example.ui.theme.ElectricBlueBright
@@ -214,11 +215,10 @@ fun TransactionRowItem(
     modifier: Modifier = Modifier
 ) {
     val isIncome = transaction.type == TransactionType.INCOME
-    val isPending = transaction.status == TransactionStatus.PENDING_REASON && !isIncome && !transaction.isInternalTransfer
+    val isPending = transaction.needsReason
     val txCurrency = transaction.currency.ifBlank { currencyCode }
     val accent = when {
         transaction.isInternalTransfer -> ElectricBlueBright
-        isPending -> AmberPending
         isIncome -> EmeraldIncome
         else -> CoralExpense
     }
@@ -231,9 +231,11 @@ fun TransactionRowItem(
     )
     val categoryDisplay = when {
         transaction.isInternalTransfer -> "Internal Transfer"
-        isPending -> "Pending reason"
-        !isIncome -> DefaultFinanceCatalog.normalizeExpenseCategoryName(transaction.categoryNameSnapshot).ifBlank { "Expense" }
-        else -> transaction.categoryNameSnapshot.ifBlank { "Income" }
+        isPending -> if (isIncome) "Income • Pending reason" else "Expense • Pending reason"
+        !isIncome -> DefaultFinanceCatalog.normalizeExpenseCategoryName(transaction.categoryNameSnapshot)
+            .ifBlank { transaction.reasonText.ifBlank { "Expense" } }
+        else -> transaction.categoryNameSnapshot
+            .ifBlank { transaction.reasonText.ifBlank { "Income" } }
     }
 
     Surface(
@@ -275,7 +277,7 @@ fun TransactionRowItem(
                 ) {
                     BadgePill(
                         text = categoryDisplay,
-                        color = accent
+                        color = if (isPending) AmberPending else accent
                     )
                     if (transaction.subcategoryNameSnapshot.isNotBlank() && !transaction.isInternalTransfer) {
                         BadgePill(
@@ -284,6 +286,18 @@ fun TransactionRowItem(
                         )
                     }
                     SourceMiniTag(source = transaction.source, bankName = transaction.bankName)
+                }
+                if (!isPending && transaction.reasonText.isNotBlank() &&
+                    !transaction.reasonText.equals(transaction.categoryNameSnapshot, ignoreCase = true)
+                ) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "Reason: ${transaction.reasonText}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
                 Spacer(modifier = Modifier.height(3.dp))
                 Text(
@@ -319,7 +333,7 @@ fun TransactionRowItem(
                         onClick = onConfirmReasonClick,
                         modifier = Modifier.height(32.dp)
                     ) {
-                        Text("Assign Reason", style = MaterialTheme.typography.labelSmall, color = AmberPending)
+                        Text("Add Reason", style = MaterialTheme.typography.labelSmall, color = AmberPending)
                     }
                 }
             }
@@ -419,51 +433,84 @@ fun EmptyStateCard(
 }
 
 /**
- * Interactive Smart Expense Reason Selection Dialog (opened from notifications, dashboard banner, or ledger).
- * Displays Smart Reason Memory suggestions first, followed by the 8 default categories and subcategories.
+ * Interactive Transaction Reason Selection & Editing Dialog for BOTH Incoming and Outgoing
+ * transactions (opened from notifications, dashboard queue, pending screen, or ledger).
+ *
+ * IMPORTANT: Intelligent suggestions are strictly advisory — they are NEVER pre-selected or
+ * auto-saved without the user explicitly tapping a suggestion, category, or typing a custom reason.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ConfirmExpenseReasonDialog(
     transaction: TransactionEntity,
     suggestions: List<SuggestedReason>,
+    smartSuggestions: List<TransactionReasonSuggestion> = emptyList(),
     expenseCategories: List<ExpenseCategoryEntity>,
     expenseSubcategories: List<ExpenseSubcategoryEntity>,
+    incomeCategories: List<IncomeCategoryEntity> = emptyList(),
     currencyCode: String,
     onDismiss: () -> Unit,
-    onConfirm: (categoryId: Long, subcategoryId: Long?, reasonText: String, notes: String, manualRecipient: String?) -> Unit
+    onSkipLater: (() -> Unit)? = null,
+    onConfirm: (categoryId: Long?, subcategoryId: Long?, reasonText: String, notes: String, manualRecipient: String?) -> Unit
 ) {
-    val initialCatId = transaction.categoryId
-        ?: suggestions.firstOrNull()?.categoryId
-        ?: expenseCategories.firstOrNull()?.id
-    val initialSubId = transaction.subcategoryId ?: suggestions.firstOrNull()?.subcategoryId
+    val isIncome = transaction.type == TransactionType.INCOME
+    val isEditingExisting = transaction.hasSavedReason
+    val accent = if (isIncome) EmeraldIncome else CoralExpense
 
-    var selectedCatId by remember(transaction.id) { mutableStateOf(initialCatId) }
-    var selectedSubId by remember(transaction.id) { mutableStateOf(initialSubId) }
-    var reasonText by remember(transaction.id) {
-        mutableStateOf(transaction.reasonText.ifBlank { suggestions.firstOrNull()?.reasonText.orEmpty() })
-    }
+    // Strictly start with the transaction's already-saved values (null / blank for uncategorized items).
+    // Unconfirmed suggestions are NEVER pre-saved as a user-provided reason.
+    var selectedCatId by remember(transaction.id) { mutableStateOf(transaction.categoryId) }
+    var selectedSubId by remember(transaction.id) { mutableStateOf(transaction.subcategoryId) }
+    var reasonText by remember(transaction.id) { mutableStateOf(transaction.reasonText) }
     var manualRecipient by remember(transaction.id) { mutableStateOf(transaction.counterpartyName) }
     var notes by remember(transaction.id) { mutableStateOf(transaction.notes) }
 
-    val availableSubs = remember(selectedCatId, expenseSubcategories) {
-        expenseSubcategories.filter { it.categoryId == selectedCatId }
+    val availableSubs = remember(selectedCatId, expenseSubcategories, isIncome) {
+        if (!isIncome && selectedCatId != null) {
+            expenseSubcategories.filter { it.categoryId == selectedCatId }
+        } else emptyList()
     }
+    val canSave = selectedCatId != null || reasonText.trim().isNotEmpty()
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
-            Column {
-                Text("Confirm Expense Reason", style = MaterialTheme.typography.titleLarge)
-                Text(
-                    text = if (transaction.counterpartyName.isNotBlank()) {
-                        "${formatCurrency(transaction.amount, currencyCode)} → ${transaction.counterpartyName}"
-                    } else {
-                        "${formatCurrency(transaction.amount, currencyCode)} • ${transaction.displayCounterpartyName}"
-                    },
-                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFontFamily),
-                    color = CoralExpense
-                )
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = when {
+                            isEditingExisting -> "Edit Transaction Reason"
+                            isIncome -> "Incoming Transaction Reason"
+                            else -> "Outgoing Expense Reason"
+                        },
+                        style = MaterialTheme.typography.titleLarge
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    BadgePill(
+                        text = if (isIncome) "Incoming / ገቢ" else "Outgoing / ወጪ",
+                        color = accent
+                    )
+                    Text(
+                        text = if (isIncome) {
+                            "+${formatCurrency(transaction.amount, currencyCode)} ← ${transaction.displayCounterpartyName}"
+                        } else if (transaction.counterpartyName.isNotBlank()) {
+                            "-${formatCurrency(transaction.amount, currencyCode)} → ${transaction.counterpartyName}"
+                        } else {
+                            "-${formatCurrency(transaction.amount, currencyCode)} • ${transaction.displayCounterpartyName}"
+                        },
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFontFamily),
+                        color = accent,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         },
         text = {
@@ -473,7 +520,26 @@ fun ConfirmExpenseReasonDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                if (suggestions.isNotEmpty()) {
+                val combinedSuggestions = remember(smartSuggestions, suggestions) {
+                    if (smartSuggestions.isNotEmpty()) {
+                        smartSuggestions
+                    } else {
+                        suggestions.map { s ->
+                            TransactionReasonSuggestion(
+                                categoryId = s.categoryId,
+                                categoryName = s.categoryName,
+                                subcategoryId = s.subcategoryId,
+                                subcategoryName = s.subcategoryName,
+                                suggestedReasonText = s.reasonText,
+                                source = com.example.domain.SuggestionSource.LEARNED_MEMORY,
+                                badgeLabel = "${s.usageCount}×",
+                                score = s.score
+                            )
+                        }
+                    }
+                }
+
+                if (combinedSuggestions.isNotEmpty()) {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = ElectricBlueBright.copy(alpha = 0.10f),
@@ -483,13 +549,13 @@ fun ConfirmExpenseReasonDialog(
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(
                                     Icons.Rounded.AutoAwesome,
-                                    contentDescription = "Smart Reason Memory",
+                                    contentDescription = "Suggested categories",
                                     tint = ElectricBlueBright,
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    "Smart Reason Memory for ${transaction.displayCounterpartyName}",
+                                    "Suggested for ${transaction.displayCounterpartyName} (tap to apply)",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = ElectricBlueBright,
                                     fontWeight = FontWeight.SemiBold
@@ -499,18 +565,18 @@ fun ConfirmExpenseReasonDialog(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                suggestions.take(4).forEach { s ->
+                                combinedSuggestions.take(4).forEach { s ->
                                     val label = if (s.subcategoryName.isNotBlank()) {
-                                        "${s.categoryName} • ${s.subcategoryName} (${s.usageCount}×)"
+                                        "${s.categoryName} • ${s.subcategoryName} (${s.badgeLabel})"
                                     } else {
-                                        "${s.categoryName} (${s.usageCount}×)"
+                                        "${s.categoryName} (${s.badgeLabel})"
                                     }
                                     FilterChip(
                                         selected = selectedCatId == s.categoryId && selectedSubId == s.subcategoryId,
                                         onClick = {
                                             selectedCatId = s.categoryId
                                             selectedSubId = s.subcategoryId
-                                            reasonText = s.reasonText
+                                            reasonText = s.suggestedReasonText.ifBlank { s.categoryName }
                                         },
                                         label = { Text(label, style = MaterialTheme.typography.labelSmall) }
                                     )
@@ -520,25 +586,39 @@ fun ConfirmExpenseReasonDialog(
                     }
                 }
 
-                Text("Expense Category", style = MaterialTheme.typography.labelLarge)
+                Text(
+                    text = if (isIncome) "Income Category (Optional if custom reason entered)" else "Expense Category (Optional if custom reason entered)",
+                    style = MaterialTheme.typography.labelLarge
+                )
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    expenseCategories.forEach { cat ->
-                        FilterChip(
-                            selected = selectedCatId == cat.id,
-                            onClick = {
-                                selectedCatId = cat.id
-                                selectedSubId = null
-                                if (reasonText.isBlank()) reasonText = cat.name
-                            },
-                            label = { Text(cat.name, style = MaterialTheme.typography.labelMedium) }
-                        )
+                    if (isIncome) {
+                        incomeCategories.forEach { cat ->
+                            FilterChip(
+                                selected = selectedCatId == cat.id,
+                                onClick = {
+                                    selectedCatId = if (selectedCatId == cat.id) null else cat.id
+                                },
+                                label = { Text(cat.name, style = MaterialTheme.typography.labelMedium) }
+                            )
+                        }
+                    } else {
+                        expenseCategories.forEach { cat ->
+                            FilterChip(
+                                selected = selectedCatId == cat.id,
+                                onClick = {
+                                    selectedCatId = if (selectedCatId == cat.id) null else cat.id
+                                    selectedSubId = null
+                                },
+                                label = { Text(cat.name, style = MaterialTheme.typography.labelMedium) }
+                            )
+                        }
                     }
                 }
 
-                if (availableSubs.isNotEmpty()) {
+                if (!isIncome && availableSubs.isNotEmpty()) {
                     Text("Subcategory", style = MaterialTheme.typography.labelLarge)
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -560,7 +640,8 @@ fun ConfirmExpenseReasonDialog(
                 OutlinedTextField(
                     value = reasonText,
                     onValueChange = { reasonText = it },
-                    label = { Text("Reason / Description") },
+                    label = { Text("Custom Reason / Description") },
+                    placeholder = { Text(if (isIncome) "e.g., Monthly salary, Rent, Refund" else "e.g., Groceries, Coffee, Taxi") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth().testTag("reason_text_input")
                 )
@@ -568,8 +649,8 @@ fun ConfirmExpenseReasonDialog(
                 OutlinedTextField(
                     value = manualRecipient,
                     onValueChange = { manualRecipient = it },
-                    label = { Text("Recipient / Merchant (Optional)") },
-                    placeholder = { Text("e.g., Shop, Pharmacy, ATM") },
+                    label = { Text(if (isIncome) "Sender / Source (Optional)" else "Recipient / Merchant (Optional)") },
+                    placeholder = { Text(if (isIncome) "e.g., Employer, Tenant, Family" else "e.g., Shop, Pharmacy, ATM") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth().testTag("optional_recipient_input")
                 )
@@ -586,20 +667,30 @@ fun ConfirmExpenseReasonDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    val catId = selectedCatId ?: return@Button
                     val recipientOverride = manualRecipient.trim().ifEmpty { null }
-                    onConfirm(catId, selectedSubId, reasonText, notes, recipientOverride)
+                    onConfirm(selectedCatId, selectedSubId, reasonText, notes, recipientOverride)
                 },
-                enabled = selectedCatId != null,
+                enabled = canSave,
                 modifier = Modifier.testTag("confirm_reason_save_btn")
             ) {
                 Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.width(6.dp))
-                Text("Confirm & Remember")
+                Text(if (isEditingExisting) "Update Reason" else "Save Reason")
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Keep Pending") }
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (!isEditingExisting && onSkipLater != null) {
+                    TextButton(
+                        onClick = onSkipLater,
+                        modifier = Modifier.testTag("skip_reason_later_btn")
+                    ) {
+                        Text("Answer Later")
+                    }
+                } else {
+                    TextButton(onClick = onDismiss) { Text("Cancel") }
+                }
+            }
         }
     )
 }

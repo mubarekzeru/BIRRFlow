@@ -29,6 +29,7 @@ import com.example.domain.AnalyticsEngine
 import com.example.domain.AnalyticsPeriod
 import com.example.domain.PortfolioCalculator
 import com.example.domain.PortfolioSummary
+import com.example.domain.TransactionReasonSuggestion
 import com.example.excel.WorkbookImportPreview
 import com.example.excel.XlsxWorkbookImporter
 import com.example.excel.XlsxWorkbookWriter
@@ -62,6 +63,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val pendingExpenses: StateFlow<List<TransactionEntity>> = repository.pendingExpenses
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val pendingReasons: StateFlow<List<TransactionEntity>> = repository.pendingReasons
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val incomeCategories: StateFlow<List<IncomeCategoryEntity>> = repository.incomeCategories
@@ -111,6 +115,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _activeReasonSuggestions = MutableStateFlow<List<SuggestedReason>>(emptyList())
     val activeReasonSuggestions: StateFlow<List<SuggestedReason>> = _activeReasonSuggestions.asStateFlow()
 
+    private val _activeSmartSuggestions = MutableStateFlow<List<TransactionReasonSuggestion>>(emptyList())
+    val activeSmartSuggestions: StateFlow<List<TransactionReasonSuggestion>> = _activeSmartSuggestions.asStateFlow()
+
     private val _importPreview = MutableStateFlow<WorkbookImportPreview?>(null)
     val importPreview: StateFlow<WorkbookImportPreview?> = _importPreview.asStateFlow()
 
@@ -125,7 +132,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _statusBanner.value = msg
     }
 
-    // ---- Smart Expense Reason Selection ----
+    // ---- Interactive Transaction Reason Selection (Incoming & Outgoing) ----
 
     fun openReasonSelectionForTransactionId(txId: Long) {
         viewModelScope.launch {
@@ -137,15 +144,87 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun openReasonSelection(tx: TransactionEntity) {
         viewModelScope.launch {
             val lookupKey = tx.counterpartyName.ifBlank { tx.displayCounterpartyName }
-            val suggestions = repository.getSuggestedReasonsForRecipient(lookupKey)
+            val suggestions = if (tx.type == TransactionType.EXPENSE) {
+                repository.getSuggestedReasonsForRecipient(lookupKey)
+            } else {
+                emptyList()
+            }
+            val smart = repository.getReasonSuggestionsForTransaction(tx)
             _activeReasonSuggestions.value = suggestions
+            _activeSmartSuggestions.value = smart
             _activeReasonTx.value = tx
         }
+    }
+
+    suspend fun loadSmartSuggestionsFor(tx: TransactionEntity): List<TransactionReasonSuggestion> {
+        return repository.getReasonSuggestionsForTransaction(tx)
     }
 
     fun dismissReasonSelection() {
         _activeReasonTx.value = null
         _activeReasonSuggestions.value = emptyList()
+        _activeSmartSuggestions.value = emptyList()
+    }
+
+    fun confirmTransactionReason(
+        txId: Long,
+        categoryId: Long?,
+        subcategoryId: Long?,
+        reasonText: String,
+        notes: String,
+        manualCounterparty: String? = null
+    ) {
+        viewModelScope.launch {
+            val updated = repository.confirmTransactionReason(
+                transactionId = txId,
+                categoryId = categoryId,
+                subcategoryId = subcategoryId,
+                reasonText = reasonText,
+                notes = notes,
+                manualCounterparty = manualCounterparty
+            )
+            if (updated != null) {
+                notificationManager.cancelTransactionNotification(txId)
+                val label = updated.categoryNameSnapshot.ifBlank { updated.reasonText }
+                _statusBanner.value = "Saved reason for ${updated.displayCounterpartyName} ($label)"
+            }
+            dismissReasonSelection()
+        }
+    }
+
+    fun batchConfirmTransactionReasons(
+        txIds: List<Long>,
+        expectedType: String,
+        categoryId: Long?,
+        subcategoryId: Long?,
+        reasonText: String,
+        notes: String = ""
+    ) {
+        viewModelScope.launch {
+            val count = repository.batchConfirmTransactionReasons(
+                transactionIds = txIds,
+                expectedType = expectedType,
+                categoryId = categoryId,
+                subcategoryId = subcategoryId,
+                reasonText = reasonText,
+                notes = notes.ifBlank { null }
+            )
+            txIds.forEach { notificationManager.cancelTransactionNotification(it) }
+            if (count > 0) {
+                _statusBanner.value = "Categorized $count transaction(s) together"
+            }
+        }
+    }
+
+    fun skipTransactionReason(txId: Long) {
+        viewModelScope.launch {
+            repository.skipTransactionReason(txId)
+            notificationManager.cancelTransactionNotification(txId)
+            if (_activeReasonTx.value?.id == txId) {
+                dismissReasonSelection()
+            }
+            _statusBanner.value = "Moved to answer later"
+        }
     }
 
     fun confirmExpenseReason(
@@ -155,23 +234,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         reasonText: String,
         notes: String,
         manualRecipient: String? = null
-    ) {
-        viewModelScope.launch {
-            val updated = repository.confirmExpenseReason(
-                transactionId = txId,
-                categoryId = categoryId,
-                subcategoryId = subcategoryId,
-                reasonText = reasonText,
-                notes = notes,
-                manualRecipient = manualRecipient
-            )
-            if (updated != null) {
-                notificationManager.cancelTransactionNotification(txId)
-                _statusBanner.value = "Saved reason for ${updated.displayCounterpartyName} (${updated.categoryNameSnapshot})"
-            }
-            dismissReasonSelection()
-        }
-    }
+    ) = confirmTransactionReason(
+        txId = txId,
+        categoryId = categoryId,
+        subcategoryId = subcategoryId,
+        reasonText = reasonText,
+        notes = notes,
+        manualCounterparty = manualRecipient
+    )
 
     // ---- Multi-Bank & Wallet Account Management ----
 
@@ -219,7 +289,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         isInternalTransfer: Boolean = false
     ) {
         viewModelScope.launch {
-            val status = if (type == TransactionType.EXPENSE && categoryId == null && !isInternalTransfer) {
+            val hasReason = categoryId != null || reason.isNotBlank()
+            val status = if (!hasReason && !isInternalTransfer) {
                 TransactionStatus.PENDING_REASON
             } else {
                 TransactionStatus.CONFIRMED
@@ -301,11 +372,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     } ?: existing.bankName,
                     currency = acct?.currency ?: existing.currency,
                     isInternalTransfer = isInternalTransfer,
-                    status = if (type == TransactionType.EXPENSE && categoryId == null && !isInternalTransfer) {
+                    status = if (categoryId == null && reason.isBlank() && !isInternalTransfer) {
                         TransactionStatus.PENDING_REASON
                     } else {
                         TransactionStatus.CONFIRMED
-                    }
+                    },
+                    reasonSkippedAt = if (categoryId != null || reason.isNotBlank()) 0L else existing.reasonSkippedAt
                 )
             )
             _statusBanner.value = "Updated transaction"
@@ -344,7 +416,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         else ->
                             "Detected ${tx.bankName} incoming ${tx.amount} ${tx.currency} from ${tx.displayCounterpartyName}."
                     }
-                    if (tx.type == TransactionType.EXPENSE && !tx.isInternalTransfer) {
+                    if (tx.needsReason && preferences.value.askTransactionReasonEnabled) {
                         openReasonSelection(tx)
                     }
                 }
@@ -386,16 +458,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun completeReasonOnboarding(importSmsNow: Boolean, enableAsking: Boolean = true) {
+        viewModelScope.launch {
+            repository.updatePreferences {
+                it.copy(
+                    hasCompletedReasonOnboarding = true,
+                    askTransactionReasonEnabled = enableAsking
+                )
+            }
+            if (importSmsNow) {
+                _isBusy.value = true
+                try {
+                    val summary = smsProcessor.scanSmsInbox(forceFullScan = true)
+                    _statusBanner.value = if (!summary.permissionGranted) {
+                        "Setup saved. Grant SMS permission anytime to import existing transactions."
+                    } else if (summary.pendingReasonCount > 0) {
+                        "Imported ${summary.importedCount} transaction(s) — ${summary.pendingReasonCount} ready in your Pending Reasons queue."
+                    } else {
+                        buildDiscoveryBanner(summary)
+                    }
+                } finally {
+                    _isBusy.value = false
+                }
+            } else {
+                _statusBanner.value = "Setup complete. You can categorize transactions anytime."
+            }
+        }
+    }
+
     private fun buildDiscoveryBanner(summary: SmsInboxScanSummary): String {
         val discoveredPart = if (summary.discoveredInstitutions.isNotEmpty()) {
             "Discovered ${summary.discoveredInstitutions.joinToString(", ")} • "
+        } else ""
+        val pendingPart = if (summary.pendingReasonCount > 0) {
+            " (${summary.pendingReasonCount} queued for reason)"
         } else ""
         return when {
             summary.scannedCount == 0 && summary.discoveredInstitutions.isEmpty() ->
                 if (summary.incremental) "Accounts up to date — no new bank/wallet SMS found."
                 else "No Ethiopian bank or wallet transaction SMS found in your inbox."
             else ->
-                "${discoveredPart}${summary.importedCount} new transaction(s), ${summary.duplicateCount} already synced."
+                "${discoveredPart}${summary.importedCount} new transaction(s)$pendingPart, ${summary.duplicateCount} already synced."
         }
     }
 
@@ -713,5 +816,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setNotificationsEnabled(enabled: Boolean) = viewModelScope.launch {
         repository.updatePreferences { it.copy(notificationsEnabled = enabled) }
+    }
+
+    fun setAskTransactionReasonEnabled(enabled: Boolean) = viewModelScope.launch {
+        repository.updatePreferences { it.copy(askTransactionReasonEnabled = enabled) }
     }
 }

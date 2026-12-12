@@ -15,9 +15,11 @@ import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.data.db.ExpenseCategoryEntity
+import com.example.data.db.IncomeCategoryEntity
 import com.example.data.db.TransactionEntity
 import com.example.data.db.TransactionSubtype
 import com.example.data.repository.SuggestedReason
+import com.example.domain.TransactionReasonSuggestion
 import java.text.NumberFormat
 import java.util.Locale
 
@@ -215,6 +217,187 @@ class ExpenseNotificationManager(private val context: Context) {
         }
     }
 
+    /**
+     * Shows an interactive Incoming Transaction Reason notification clearly distinguished from
+     * outgoing expenses ("Incoming: +amount", "From: sender"). Never saves an unconfirmed suggestion.
+     */
+    fun showIncomingTransactionNotification(
+        transaction: TransactionEntity,
+        topSuggestion: TransactionReasonSuggestion?,
+        defaultIncomeCategories: List<IncomeCategoryEntity>
+    ) {
+        if (!hasNotificationPermission()) return
+        createNotificationChannels()
+
+        val formatter = NumberFormat.getNumberInstance(Locale.US).apply {
+            minimumFractionDigits = 2
+            maximumFractionDigits = 2
+        }
+        val amountFormatted = formatter.format(transaction.amount)
+        val notificationId = notificationIdFor(transaction.id)
+
+        val openReasonIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_PENDING_TX_ID, transaction.id)
+        }
+        val openReasonPendingIntent = PendingIntent.getActivity(
+            context,
+            notificationId,
+            openReasonIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val hasSender = transaction.counterpartyName.isNotBlank()
+        val displayLabel = transaction.displayCounterpartyName
+        val bankLabel = transaction.bankName.ifBlank { "Bank" }
+        val currency = transaction.currency.ifBlank { "ETB" }
+
+        val title = "$bankLabel Incoming: +$amountFormatted $currency"
+        val bodyText = buildString {
+            if (hasSender) {
+                append("From: ${transaction.counterpartyName}")
+            } else {
+                append(displayLabel)
+            }
+            if (topSuggestion != null) {
+                append("\nSuggested category: ${topSuggestion.categoryName} (${topSuggestion.badgeLabel})")
+            } else {
+                append("\nTap to select an income category or enter a custom reason")
+            }
+        }
+        val contentSummary = when {
+            topSuggestion != null -> "From $displayLabel • Suggested: ${topSuggestion.categoryName}"
+            hasSender -> "From ${transaction.counterpartyName} — Tap to categorize income"
+            else -> "$displayLabel — Tap to categorize income"
+        }
+
+        val builder = NotificationCompat.Builder(context, CHANNEL_EXPENSE_REASON)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle(title)
+            .setContentText(contentSummary)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(bodyText))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setContentIntent(openReasonPendingIntent)
+            .setAutoCancel(true)
+
+        if (topSuggestion != null) {
+            val confirmIntent = Intent(context, ExpenseReasonActionReceiver::class.java).apply {
+                action = ACTION_CONFIRM_REASON
+                putExtra(EXTRA_TX_ID, transaction.id)
+                putExtra(EXTRA_CATEGORY_ID, topSuggestion.categoryId)
+                putExtra(EXTRA_SUBCATEGORY_ID, -1L)
+                putExtra(EXTRA_REASON_TEXT, topSuggestion.suggestedReasonText.ifBlank { topSuggestion.categoryName })
+                putExtra(EXTRA_NOTIFICATION_ID, notificationId)
+            }
+            val confirmPi = PendingIntent.getBroadcast(
+                context,
+                notificationId + 1,
+                confirmIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(0, "Confirm: ${topSuggestion.categoryName}", confirmPi)
+        } else {
+            val firstIncomeCat = defaultIncomeCategories.firstOrNull()
+            if (firstIncomeCat != null) {
+                val quickCatIntent = Intent(context, ExpenseReasonActionReceiver::class.java).apply {
+                    action = ACTION_CONFIRM_REASON
+                    putExtra(EXTRA_TX_ID, transaction.id)
+                    putExtra(EXTRA_CATEGORY_ID, firstIncomeCat.id)
+                    putExtra(EXTRA_SUBCATEGORY_ID, -1L)
+                    putExtra(EXTRA_REASON_TEXT, firstIncomeCat.name)
+                    putExtra(EXTRA_NOTIFICATION_ID, notificationId)
+                }
+                val quickPi = PendingIntent.getBroadcast(
+                    context,
+                    notificationId + 1,
+                    quickCatIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                builder.addAction(0, firstIncomeCat.name, quickPi)
+            }
+        }
+
+        val remoteInput = RemoteInput.Builder(KEY_QUICK_REASON_REPLY)
+            .setLabel("Type income reason or category")
+            .setChoices(defaultIncomeCategories.take(6).map { it.name }.toTypedArray())
+            .build()
+
+        val replyIntent = Intent(context, ExpenseReasonActionReceiver::class.java).apply {
+            action = ACTION_QUICK_REPLY
+            putExtra(EXTRA_TX_ID, transaction.id)
+            putExtra(EXTRA_NOTIFICATION_ID, notificationId)
+        }
+        val replyFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        val replyPi = PendingIntent.getBroadcast(
+            context,
+            notificationId + 2,
+            replyIntent,
+            replyFlags
+        )
+        val replyAction = NotificationCompat.Action.Builder(0, "Quick Reason", replyPi)
+            .addRemoteInput(remoteInput)
+            .build()
+        builder.addAction(replyAction)
+        builder.addAction(0, "Select Reason", openReasonPendingIntent)
+
+        try {
+            NotificationManagerCompat.from(context).notify(notificationId, builder.build())
+        } catch (_: SecurityException) {
+            // Permission revoked mid-flight; pending transaction remains safely stored in Room
+        }
+    }
+
+    /**
+     * Single calm summary notification for multiple pending historical/uncategorized transactions
+     * so BirrFlow never floods the notification shade.
+     */
+    fun showPendingQueueSummaryNotification(
+        pendingCount: Int,
+        outgoingCount: Int,
+        incomingCount: Int
+    ) {
+        if (!hasNotificationPermission() || pendingCount <= 0) return
+        createNotificationChannels()
+
+        val openQueueIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_TAB, "pending_reasons")
+        }
+        val pi = PendingIntent.getActivity(
+            context,
+            PENDING_QUEUE_SUMMARY_ID,
+            openQueueIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val detail = buildString {
+            append("$pendingCount transaction(s) waiting for a reason")
+            val parts = mutableListOf<String>()
+            if (outgoingCount > 0) parts.add("$outgoingCount outgoing")
+            if (incomingCount > 0) parts.add("$incomingCount incoming")
+            if (parts.isNotEmpty()) append(" (${parts.joinToString(", ")})")
+        }
+
+        val notification = NotificationCompat.Builder(context, CHANNEL_RENT_ALERTS)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle("BirrFlow • Categorize Pending Transactions")
+            .setContentText(detail)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .build()
+
+        try {
+            NotificationManagerCompat.from(context).notify(PENDING_QUEUE_SUMMARY_ID, notification)
+        } catch (_: SecurityException) {
+        }
+    }
+
     fun showOverdueRentNotification(overdueCount: Int, totalOutstandingEtb: Double) {
         if (!hasNotificationPermission() || overdueCount <= 0) return
         createNotificationChannels()
@@ -268,6 +451,7 @@ class ExpenseNotificationManager(private val context: Context) {
         const val EXTRA_NOTIFICATION_ID = "extra_notification_id"
         const val KEY_QUICK_REASON_REPLY = "key_quick_reason_reply"
         private const val RENT_NOTIFICATION_ID = 90501
+        private const val PENDING_QUEUE_SUMMARY_ID = 90502
 
         fun notificationIdFor(txId: Long): Int = 20000 + (txId % 50000).toInt()
     }

@@ -29,7 +29,8 @@ data class SmsInboxScanSummary(
     val failedIgnoredCount: Int,
     val permissionGranted: Boolean,
     val discoveredInstitutions: List<String> = emptyList(),
-    val incremental: Boolean = false
+    val incremental: Boolean = false,
+    val pendingReasonCount: Int = 0
 )
 
 class CbeSmsProcessor(
@@ -57,11 +58,9 @@ class CbeSmsProcessor(
             is MultiBankParseResult.Success -> {
                 val multi = parsed.result
                 val tx = multi.parsed
-                val initialStatus = if (tx.type == TransactionType.EXPENSE) {
-                    TransactionStatus.PENDING_REASON
-                } else {
-                    TransactionStatus.CONFIRMED
-                }
+                // Every newly imported/detected incoming or outgoing transaction without a saved reason
+                // enters the pending-reasons queue. Suggestions are NEVER auto-saved as a user reason.
+                val initialStatus = TransactionStatus.PENDING_REASON
                 val sourceTag = if (multi.institutionId == "cbe") {
                     TransactionSource.CBE_SMS
                 } else {
@@ -103,20 +102,40 @@ class CbeSmsProcessor(
                     is SaveTransactionResult.IgnoredFailed -> SmsProcessingOutcome.FailedIgnored(saveResult.message)
                     is SaveTransactionResult.Inserted -> {
                         val savedTx = saveResult.transaction
-                        if (showNotificationForOutgoing &&
-                            savedTx.type == TransactionType.EXPENSE &&
-                            !savedTx.isInternalTransfer
-                        ) {
+                        if (showNotificationForOutgoing && savedTx.needsReason) {
                             val prefs = repository.getPreferencesOnce()
-                            if (prefs.notificationsEnabled) {
-                                val lookupKey = savedTx.counterpartyName.ifBlank { savedTx.displayCounterpartyName }
-                                val suggestions = repository.getSuggestedReasonsForRecipient(lookupKey)
-                                val categories = repository.getAllExpenseCategoriesOnce()
-                                notificationManager.showOutgoingExpenseNotification(
-                                    transaction = savedTx,
-                                    topSuggestion = suggestions.firstOrNull(),
-                                    defaultCategories = categories
-                                )
+                            if (prefs.notificationsEnabled && prefs.askTransactionReasonEnabled) {
+                                val smartSuggestions = repository.getReasonSuggestionsForTransaction(savedTx)
+                                if (savedTx.type == TransactionType.EXPENSE) {
+                                    val lookupKey = savedTx.counterpartyName.ifBlank { savedTx.displayCounterpartyName }
+                                    val learned = repository.getSuggestedReasonsForRecipient(lookupKey)
+                                    val topExpenseSuggestion = learned.firstOrNull() ?: smartSuggestions.firstOrNull()?.let { s ->
+                                        com.example.data.repository.SuggestedReason(
+                                            historyId = 0L,
+                                            categoryId = s.categoryId,
+                                            categoryName = s.categoryName,
+                                            subcategoryId = s.subcategoryId,
+                                            subcategoryName = s.subcategoryName,
+                                            reasonText = s.suggestedReasonText,
+                                            usageCount = 1,
+                                            lastUsedAt = savedTx.timestampEpochMillis,
+                                            score = s.score
+                                        )
+                                    }
+                                    val categories = repository.getAllExpenseCategoriesOnce()
+                                    notificationManager.showOutgoingExpenseNotification(
+                                        transaction = savedTx,
+                                        topSuggestion = topExpenseSuggestion,
+                                        defaultCategories = categories
+                                    )
+                                } else {
+                                    val incomeCategories = repository.getAllIncomeCategoriesOnce()
+                                    notificationManager.showIncomingTransactionNotification(
+                                        transaction = savedTx,
+                                        topSuggestion = smartSuggestions.firstOrNull(),
+                                        defaultIncomeCategories = incomeCategories
+                                    )
+                                }
                             }
                         }
                         SmsProcessingOutcome.Recorded(savedTx)
@@ -130,11 +149,8 @@ class CbeSmsProcessor(
      * Scans the device SMS inbox locally to automatically discover Ethiopian banks & digital
      * wallets and import their transactions when READ_SMS has been granted.
      *
-     * Performance optimization:
-     * - When [forceFullScan] is false and a previous sync timestamp exists, performs an incremental
-     *   query (`date > lastSmsSyncMillis - 60s`) so the app never repeatedly scans the entire inbox.
-     * - Caps total inspected rows so large personal inboxes stay fast and responsive.
-     * - Safely returns `permissionGranted = false` without crashing if permission is denied.
+     * Historical transactions imported here are added quietly to the Pending Reasons queue
+     * (never interrupting the user with dozens of notifications).
      */
     suspend fun scanSmsInbox(
         limit: Int = 500,
@@ -161,6 +177,7 @@ class CbeSmsProcessor(
         var inspectedRows = 0
         var scanned = 0
         var imported = 0
+        var pendingAdded = 0
         var duplicates = 0
         var failedIgnored = 0
         var newestSmsTimestamp = prefs.lastSmsSyncMillis
@@ -198,15 +215,20 @@ class CbeSmsProcessor(
                     }
                     scanned++
                     when (
-                        processIncomingSms(
+                        val outcome = processIncomingSms(
                             sender = sender,
                             body = body,
                             receivedTimestampMillis = dateMillis,
                             requireCbeSender = true,
-                            showNotificationForOutgoing = false // Batch discovery stays quiet; pending items appear in Dashboard
+                            showNotificationForOutgoing = false // Batch historical import stays quiet; items enter Pending Reasons queue
                         )
                     ) {
-                        is SmsProcessingOutcome.Recorded -> imported++
+                        is SmsProcessingOutcome.Recorded -> {
+                            imported++
+                            if (outcome.transaction.needsReason) {
+                                pendingAdded++
+                            }
+                        }
                         is SmsProcessingOutcome.DuplicateSkipped -> duplicates++
                         is SmsProcessingOutcome.FailedIgnored -> failedIgnored++
                         is SmsProcessingOutcome.Unrecognized -> Unit
@@ -234,7 +256,8 @@ class CbeSmsProcessor(
             failedIgnoredCount = failedIgnored,
             permissionGranted = true,
             discoveredInstitutions = discovered,
-            incremental = isIncremental
+            incremental = isIncremental,
+            pendingReasonCount = pendingAdded
         )
     }
 }

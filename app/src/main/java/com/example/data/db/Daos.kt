@@ -19,8 +19,35 @@ interface TransactionDao {
     @Query("SELECT * FROM transactions WHERE id = :id LIMIT 1")
     suspend fun getById(id: Long): TransactionEntity?
 
-    @Query("SELECT * FROM transactions WHERE status = 'PENDING_REASON' AND type = 'EXPENSE' ORDER BY timestampEpochMillis DESC")
+    @Query("SELECT * FROM transactions WHERE status = 'PENDING_REASON' AND type = 'EXPENSE' AND isInternalTransfer = 0 ORDER BY CASE WHEN reasonSkippedAt = 0 THEN 0 ELSE 1 END ASC, timestampEpochMillis DESC, id DESC")
     fun observePendingExpenses(): Flow<List<TransactionEntity>>
+
+    @Query(
+        """
+        SELECT * FROM transactions
+        WHERE status = 'PENDING_REASON'
+          AND isInternalTransfer = 0
+        ORDER BY CASE WHEN reasonSkippedAt = 0 THEN 0 ELSE 1 END ASC,
+                 timestampEpochMillis DESC,
+                 id DESC
+        """
+    )
+    fun observePendingReasons(): Flow<List<TransactionEntity>>
+
+    @Query(
+        """
+        SELECT * FROM transactions
+        WHERE status = 'PENDING_REASON'
+          AND isInternalTransfer = 0
+        ORDER BY CASE WHEN reasonSkippedAt = 0 THEN 0 ELSE 1 END ASC,
+                 timestampEpochMillis DESC,
+                 id DESC
+        """
+    )
+    suspend fun getPendingReasonsOnce(): List<TransactionEntity>
+
+    @Query("UPDATE transactions SET reasonSkippedAt = :skippedAt WHERE id = :txId")
+    suspend fun markReasonSkipped(txId: Long, skippedAt: Long)
 
     @Query(
         """
@@ -50,7 +77,7 @@ interface TransactionDao {
     @Query("UPDATE transactions SET accountId = NULL WHERE accountId = :accountId")
     suspend fun unlinkAccountFromTransactions(accountId: Long)
 
-    @Query("UPDATE transactions SET isInternalTransfer = :isInternal, linkedTransferId = :linkedId WHERE id = :txId")
+    @Query("UPDATE transactions SET isInternalTransfer = :isInternal, linkedTransferId = :linkedId, status = CASE WHEN :isInternal = 1 THEN 'CONFIRMED' ELSE status END WHERE id = :txId")
     suspend fun setInternalTransferLink(txId: Long, isInternal: Boolean, linkedId: Long?)
 
     @Query(

@@ -26,6 +26,8 @@ import com.example.data.db.TransactionStatus
 import com.example.data.db.TransactionSubtype
 import com.example.data.db.TransactionType
 import com.example.data.db.UserPreferenceEntity
+import com.example.domain.ReasonSuggestionEngine
+import com.example.domain.TransactionReasonSuggestion
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -69,6 +71,7 @@ class FinanceRepository(private val db: AppDatabase) {
     val accounts: Flow<List<AccountEntity>> = db.accountDao().observeAll()
     val transactions: Flow<List<TransactionEntity>> = db.transactionDao().observeAll()
     val pendingExpenses: Flow<List<TransactionEntity>> = db.transactionDao().observePendingExpenses()
+    val pendingReasons: Flow<List<TransactionEntity>> = db.transactionDao().observePendingReasons()
     val incomeCategories: Flow<List<IncomeCategoryEntity>> = db.incomeCategoryDao().observeAll()
     val expenseCategories: Flow<List<ExpenseCategoryEntity>> = db.expenseCategoryDao().observeAll()
     val expenseSubcategories: Flow<List<ExpenseSubcategoryEntity>> = db.expenseSubcategoryDao().observeAll()
@@ -698,7 +701,172 @@ class FinanceRepository(private val db: AppDatabase) {
 
         db.transactionDao().setInternalTransferLink(saved.id, true, match.id)
         db.transactionDao().setInternalTransferLink(match.id, true, saved.id)
-        return saved.copy(isInternalTransfer = true, linkedTransferId = match.id)
+        return saved.copy(
+            isInternalTransfer = true,
+            linkedTransferId = match.id,
+            status = TransactionStatus.CONFIRMED
+        )
+    }
+
+    suspend fun getPendingReasonsOnce(): List<TransactionEntity> = withContext(Dispatchers.IO) {
+        db.transactionDao().getPendingReasonsOnce()
+    }
+
+    /**
+     * Generates intelligent category/reason suggestions for any incoming or outgoing transaction
+     * based on Smart Reason Memory, registered tenants, and transaction descriptions.
+     * NEVER mutates or saves unconfirmed suggestions to the transaction record.
+     */
+    suspend fun getReasonSuggestionsForTransaction(
+        transaction: TransactionEntity
+    ): List<TransactionReasonSuggestion> = withContext(Dispatchers.IO) {
+        val lookupKey = transaction.counterpartyName.ifBlank { transaction.displayCounterpartyName }
+        val learnedExpense = if (transaction.type == TransactionType.EXPENSE) {
+            getSuggestedReasonsForRecipient(lookupKey)
+        } else {
+            emptyList()
+        }
+        ReasonSuggestionEngine.suggestForTransaction(
+            transaction = transaction,
+            learnedExpenseSuggestions = learnedExpense,
+            expenseCategories = db.expenseCategoryDao().getAllOnce(),
+            incomeCategories = db.incomeCategoryDao().getAllOnce(),
+            senders = db.senderDao().getAllOnce(),
+            tenants = db.tenantDao().getAllOnce(),
+            priorConfirmedTransactions = db.transactionDao().getAllOnce()
+                .filter { it.status == TransactionStatus.CONFIRMED }
+        )
+    }
+
+    /**
+     * Confirms or edits the user-provided reason/category for either an INCOMING or OUTGOING
+     * transaction. Supports selecting a category, entering a custom reason text alone, or both.
+     * Preserves transaction amount, balances, accounts, and timestamps intact.
+     */
+    suspend fun confirmTransactionReason(
+        transactionId: Long,
+        categoryId: Long?,
+        subcategoryId: Long?,
+        reasonText: String,
+        notes: String? = null,
+        manualCounterparty: String? = null
+    ): TransactionEntity? = withContext(Dispatchers.IO) {
+        val existing = db.transactionDao().getById(transactionId) ?: return@withContext null
+        val trimmedReason = reasonText.trim()
+
+        var resolvedCategoryId: Long? = null
+        var resolvedCategoryName = ""
+        var resolvedSubcategoryId: Long? = null
+        var resolvedSubcategoryName = ""
+        var isRental = existing.isRentalRelated
+
+        if (existing.type == TransactionType.EXPENSE) {
+            if (categoryId != null) {
+                val category = db.expenseCategoryDao().getById(categoryId) ?: return@withContext null
+                val sub = subcategoryId?.let { db.expenseSubcategoryDao().getById(it) }
+                resolvedCategoryId = category.id
+                resolvedCategoryName = DefaultFinanceCatalog.normalizeExpenseCategoryName(category.name)
+                resolvedSubcategoryId = sub?.id
+                resolvedSubcategoryName = sub?.name ?: ""
+            }
+        } else {
+            if (categoryId != null) {
+                val category = db.incomeCategoryDao().getById(categoryId) ?: return@withContext null
+                resolvedCategoryId = category.id
+                resolvedCategoryName = category.name
+                isRental = isRental || category.name == DefaultFinanceCatalog.RENTAL_INCOME_CATEGORY
+            }
+        }
+
+        // Require at least a chosen category OR a custom reason text before confirming
+        if (resolvedCategoryId == null && trimmedReason.isEmpty()) {
+            return@withContext null
+        }
+
+        val cleanReason = trimmedReason.ifEmpty {
+            resolvedSubcategoryName.ifEmpty { resolvedCategoryName }
+        }
+        val updatedCounterparty = when {
+            manualCounterparty != null && manualCounterparty.trim().isNotEmpty() -> manualCounterparty.trim()
+            else -> existing.counterpartyName
+        }
+
+        val updated = existing.copy(
+            counterpartyName = updatedCounterparty,
+            counterpartyKey = normalizeKey(updatedCounterparty),
+            categoryId = resolvedCategoryId,
+            categoryNameSnapshot = resolvedCategoryName,
+            subcategoryId = resolvedSubcategoryId,
+            subcategoryNameSnapshot = resolvedSubcategoryName,
+            reasonText = cleanReason,
+            notes = notes ?: existing.notes,
+            status = TransactionStatus.CONFIRMED,
+            isRentalRelated = isRental,
+            reasonSkippedAt = 0L
+        )
+        db.transactionDao().update(updated)
+
+        if (updatedCounterparty.isNotBlank() && updatedCounterparty != existing.counterpartyName) {
+            recomputeCounterpartyTotals()
+        }
+
+        if (updated.type == TransactionType.EXPENSE && resolvedCategoryId != null) {
+            val memoryRecipientKey = updated.counterpartyName.ifBlank { updated.displayCounterpartyName }
+            recordReasonMemory(
+                recipientDisplayName = memoryRecipientKey,
+                categoryId = resolvedCategoryId,
+                categoryName = resolvedCategoryName,
+                subcategoryId = resolvedSubcategoryId,
+                subcategoryName = resolvedSubcategoryName,
+                reasonText = cleanReason
+            )
+        } else if (updated.type == TransactionType.INCOME && resolvedCategoryId != null && updated.counterpartyKey.isNotBlank()) {
+            val sender = db.senderDao().findByKey(updated.counterpartyKey)
+            if (sender != null) {
+                db.senderDao().update(sender.copy(preferredIncomeCategoryId = resolvedCategoryId))
+            }
+        }
+        updated
+    }
+
+    /**
+     * Categorizes multiple selected pending transactions together in one operation.
+     * Skips any transaction whose type does not match the chosen category (when a category is given)
+     * so incoming and outgoing transactions remain strictly distinguishable.
+     */
+    suspend fun batchConfirmTransactionReasons(
+        transactionIds: List<Long>,
+        expectedType: String,
+        categoryId: Long?,
+        subcategoryId: Long?,
+        reasonText: String,
+        notes: String? = null
+    ): Int = withContext(Dispatchers.IO) {
+        var count = 0
+        transactionIds.distinct().forEach { txId ->
+            val tx = db.transactionDao().getById(txId) ?: return@forEach
+            if (tx.type != expectedType) return@forEach
+            val res = confirmTransactionReason(
+                transactionId = txId,
+                categoryId = categoryId,
+                subcategoryId = subcategoryId,
+                reasonText = reasonText,
+                notes = notes
+            )
+            if (res != null) count++
+        }
+        count
+    }
+
+    /**
+     * Marks a pending transaction as skipped for now so the user can answer it later.
+     * Keeps status = PENDING_REASON and never saves an unconfirmed or fake reason.
+     */
+    suspend fun skipTransactionReason(transactionId: Long) = withContext(Dispatchers.IO) {
+        val existing = db.transactionDao().getById(transactionId) ?: return@withContext
+        if (existing.status == TransactionStatus.PENDING_REASON) {
+            db.transactionDao().markReasonSkipped(transactionId, System.currentTimeMillis())
+        }
     }
 
     suspend fun confirmExpenseReason(
@@ -708,44 +876,14 @@ class FinanceRepository(private val db: AppDatabase) {
         reasonText: String,
         notes: String? = null,
         manualRecipient: String? = null
-    ): TransactionEntity? = withContext(Dispatchers.IO) {
-        val existing = db.transactionDao().getById(transactionId) ?: return@withContext null
-        val category = db.expenseCategoryDao().getById(categoryId) ?: return@withContext null
-        val sub = subcategoryId?.let { db.expenseSubcategoryDao().getById(it) }
-        val cleanReason = reasonText.trim().ifEmpty { sub?.name ?: category.name }
-        val updatedCounterparty = when {
-            manualRecipient != null && manualRecipient.trim().isNotEmpty() -> manualRecipient.trim()
-            else -> existing.counterpartyName
-        }
-
-        val updated = existing.copy(
-            counterpartyName = updatedCounterparty,
-            counterpartyKey = normalizeKey(updatedCounterparty),
-            categoryId = category.id,
-            categoryNameSnapshot = DefaultFinanceCatalog.normalizeExpenseCategoryName(category.name),
-            subcategoryId = sub?.id,
-            subcategoryNameSnapshot = sub?.name ?: "",
-            reasonText = cleanReason,
-            notes = notes ?: existing.notes,
-            status = TransactionStatus.CONFIRMED
-        )
-        db.transactionDao().update(updated)
-
-        if (updatedCounterparty.isNotBlank() && updatedCounterparty != existing.counterpartyName) {
-            recomputeCounterpartyTotals()
-        }
-
-        val memoryRecipientKey = updated.counterpartyName.ifBlank { updated.displayCounterpartyName }
-        recordReasonMemory(
-            recipientDisplayName = memoryRecipientKey,
-            categoryId = category.id,
-            categoryName = updated.categoryNameSnapshot,
-            subcategoryId = sub?.id,
-            subcategoryName = sub?.name ?: "",
-            reasonText = cleanReason
-        )
-        updated
-    }
+    ): TransactionEntity? = confirmTransactionReason(
+        transactionId = transactionId,
+        categoryId = categoryId,
+        subcategoryId = subcategoryId,
+        reasonText = reasonText,
+        notes = notes,
+        manualCounterparty = manualRecipient
+    )
 
     suspend fun updateTransaction(entity: TransactionEntity) = withContext(Dispatchers.IO) {
         val existing = db.transactionDao().getById(entity.id)
@@ -1191,6 +1329,8 @@ class FinanceRepository(private val db: AppDatabase) {
             put("notificationsEnabled", prefs.notificationsEnabled)
             if (prefs.latestCbeBalance != null) put("latestCbeBalance", prefs.latestCbeBalance)
             put("latestCbeBalanceTimestamp", prefs.latestCbeBalanceTimestamp)
+            put("hasCompletedReasonOnboarding", prefs.hasCompletedReasonOnboarding)
+            put("askTransactionReasonEnabled", prefs.askTransactionReasonEnabled)
         })
 
         root.put("incomeCategories", JSONArray().apply {
@@ -1392,7 +1532,9 @@ class FinanceRepository(private val db: AppDatabase) {
                             0L
                         } else {
                             cur.latestCbeBalanceTimestamp
-                        }
+                        },
+                        hasCompletedReasonOnboarding = p.optBoolean("hasCompletedReasonOnboarding", cur.hasCompletedReasonOnboarding),
+                        askTransactionReasonEnabled = p.optBoolean("askTransactionReasonEnabled", cur.askTransactionReasonEnabled)
                     )
                 }
             }

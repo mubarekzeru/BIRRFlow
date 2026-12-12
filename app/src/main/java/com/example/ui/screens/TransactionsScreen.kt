@@ -335,7 +335,7 @@ fun TransactionsScreen(
                         calendarSystem = preferences.calendarSystem,
                         currencyCode = preferences.currencyCode,
                         onClick = { onEditTransaction(tx) },
-                        onConfirmReasonClick = if (tx.status == TransactionStatus.PENDING_REASON && tx.type == TransactionType.EXPENSE && !tx.isInternalTransfer) {
+                        onConfirmReasonClick = if (tx.needsReason) {
                             { onConfirmReason(tx) }
                         } else null
                     )

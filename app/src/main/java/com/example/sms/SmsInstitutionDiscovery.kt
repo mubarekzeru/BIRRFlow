@@ -93,6 +93,7 @@ object SmsInstitutionDetector {
 
     private val debitKeywords = listOf(
         "debited", "debit transaction", "has been debited", "you have transferred",
+        "successfully transferred", "transferred", "transfer of",
         "you have sent", "you have paid", "sent to", "paid to", "withdrawn", "cash out",
         "deducted", "debit alert", "payment of",
         "አስተላልፈዋል", "ከፍለዋል", "ልከዋል", "ወጪ ሆኗል", "ተቀንሷል"
@@ -140,6 +141,17 @@ object SmsInstitutionDetector {
      * Fast pre-filter used by BroadcastReceiver and inbox scanner to skip ordinary personal SMS
      * immediately without allocating regex matches or hitting Room.
      */
+    private fun isBalanceInquiryOnly(lowerBody: String): Boolean {
+        val hasMovement = creditKeywords.any { lowerBody.contains(it) } ||
+            debitKeywords.any { lowerBody.contains(it) }
+        if (hasMovement) return false
+        return lowerBody.contains("balance inquiry") ||
+            lowerBody.contains("balance enquiry") ||
+            lowerBody.contains("your current balance") ||
+            lowerBody.contains("available balance") ||
+            lowerBody.contains("ቀሪ ሂሳብ")
+    }
+
     fun isLikelyFinancialTransactionSms(sender: String, body: String): Boolean {
         if (body.isBlank()) return false
         if (isPersonalPhoneNumber(sender)) return false
@@ -147,12 +159,11 @@ object SmsInstitutionDetector {
         if (SmsParsingUtils.isOtpOrPromo(normalized)) return false
         val lower = normalized.lowercase(Locale.US)
         if (conversationalNoiseKeywords.any { lower.contains(it) }) return false
+        if (isBalanceInquiryOnly(lower)) return false
 
-        val hasFinancialCue = creditKeywords.any { lower.contains(it) } ||
-            debitKeywords.any { lower.contains(it) } ||
-            currencyAmountRegex.containsMatchIn(normalized) ||
-            SmsParsingUtils.extractExplicitBalance(normalized) != null
-        if (!hasFinancialCue) return false
+        val hasMovementKeyword = creditKeywords.any { lower.contains(it) } ||
+            debitKeywords.any { lower.contains(it) }
+        if (!hasMovementKeyword) return false
 
         if (MultiBankSmsRegistry.isSupportedSms(sender, normalized)) return true
         val inst = identifyInstitution(sender, normalized) ?: return false
@@ -239,10 +250,13 @@ object SmsInstitutionDetector {
             return MultiBankParseResult.Unrecognized("OTP or promotional alert ignored")
         }
 
-        // Reject casual personal messages mentioning bank names before running any fallback parser
+        // Reject casual personal messages and balance-inquiry-only alerts before running any parser
         val lower = normalized.lowercase(Locale.US)
         if (conversationalNoiseKeywords.any { lower.contains(it) }) {
             return MultiBankParseResult.Unrecognized("Conversational message ignored")
+        }
+        if (isBalanceInquiryOnly(lower)) {
+            return MultiBankParseResult.Unrecognized("Balance inquiry SMS ignored")
         }
 
         // 1. Dedicated verified parsers take top priority (preserves all CBE / Telebirr / CBE Birr / M-PESA / Awash / Dashen / BoA accuracy)

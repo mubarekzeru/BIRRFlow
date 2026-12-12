@@ -22,7 +22,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ReportRecordEntity::class,
         UserPreferenceEntity::class
     ],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -227,7 +227,21 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
-        val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE transactions ADD COLUMN reasonSkippedAt INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE user_preferences ADD COLUMN hasCompletedReasonOnboarding INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE user_preferences ADD COLUMN askTransactionReasonEnabled INTEGER NOT NULL DEFAULT 1")
+            }
+        }
+
+        val ALL_MIGRATIONS: Array<Migration> = arrayOf(
+            MIGRATION_1_2,
+            MIGRATION_2_3,
+            MIGRATION_3_4,
+            MIGRATION_4_5,
+            MIGRATION_5_6
+        )
 
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
@@ -263,8 +277,8 @@ abstract class AppDatabase : RoomDatabase() {
                 db.execSQL(
                     """
                     INSERT OR IGNORE INTO user_preferences
-                    (id, themeMode, calendarSystem, language, currencyCode, openingTrackedBalance, smsAutoDetectEnabled, notificationsEnabled, lastSmsSyncMillis, latestCbeBalance, latestCbeBalanceTimestamp)
-                    VALUES (1, 'SYSTEM', 'ETHIOPIAN', 'BILINGUAL', 'ETB', 0.0, 1, 1, 0, NULL, 0)
+                    (id, themeMode, calendarSystem, language, currencyCode, openingTrackedBalance, smsAutoDetectEnabled, notificationsEnabled, lastSmsSyncMillis, latestCbeBalance, latestCbeBalanceTimestamp, hasCompletedReasonOnboarding, askTransactionReasonEnabled)
+                    VALUES (1, 'SYSTEM', 'ETHIOPIAN', 'BILINGUAL', 'ETB', 0.0, 1, 1, 0, NULL, 0, 0, 1)
                     """.trimIndent()
                 )
 

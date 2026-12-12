@@ -35,11 +35,12 @@ class ExpenseReasonActionReceiver : BroadcastReceiver() {
                 when (intent.action) {
                     ExpenseNotificationManager.ACTION_CONFIRM_REASON -> {
                         val catId = intent.getLongExtra(ExpenseNotificationManager.EXTRA_CATEGORY_ID, -1L)
+                            .takeIf { it > 0L }
                         val subId = intent.getLongExtra(ExpenseNotificationManager.EXTRA_SUBCATEGORY_ID, -1L)
                             .takeIf { it > 0L }
                         val reasonText = intent.getStringExtra(ExpenseNotificationManager.EXTRA_REASON_TEXT).orEmpty()
-                        if (catId > 0L) {
-                            app.repository.confirmExpenseReason(
+                        if (catId != null || reasonText.isNotBlank()) {
+                            app.repository.confirmTransactionReason(
                                 transactionId = txId,
                                 categoryId = catId,
                                 subcategoryId = subId,
@@ -57,29 +58,38 @@ class ExpenseReasonActionReceiver : BroadcastReceiver() {
                             .orEmpty()
 
                         if (replyText.isNotEmpty()) {
-                            val normalized = DefaultFinanceCatalog.normalizeExpenseCategoryName(replyText)
-                            val categories = app.repository.getAllExpenseCategoriesOnce()
-                            val subcategories = app.repository.getAllExpenseSubcategoriesOnce()
+                            val tx = app.repository.getTransactionById(txId)
+                            if (tx != null) {
+                                if (tx.type == com.example.data.db.TransactionType.INCOME) {
+                                    val incomeCategories = app.repository.getAllIncomeCategoriesOnce()
+                                    val matchedIncome = incomeCategories.firstOrNull {
+                                        it.name.equals(replyText, ignoreCase = true)
+                                    }
+                                    app.repository.confirmTransactionReason(
+                                        transactionId = txId,
+                                        categoryId = matchedIncome?.id,
+                                        subcategoryId = null,
+                                        reasonText = replyText
+                                    )
+                                } else {
+                                    val normalized = DefaultFinanceCatalog.normalizeExpenseCategoryName(replyText)
+                                    val categories = app.repository.getAllExpenseCategoriesOnce()
+                                    val subcategories = app.repository.getAllExpenseSubcategoriesOnce()
 
-                            val matchedCategory = categories.firstOrNull {
-                                it.name.equals(normalized, ignoreCase = true)
-                            }
-                            val matchedSub = if (matchedCategory == null) {
-                                subcategories.firstOrNull { it.name.equals(replyText, ignoreCase = true) }
-                            } else null
+                                    val matchedCategory = categories.firstOrNull {
+                                        it.name.equals(normalized, ignoreCase = true)
+                                    }
+                                    val matchedSub = if (matchedCategory == null) {
+                                        subcategories.firstOrNull { it.name.equals(replyText, ignoreCase = true) }
+                                    } else null
 
-                            val targetCategoryId = matchedCategory?.id
-                                ?: matchedSub?.categoryId
-                                ?: categories.firstOrNull { it.name == DefaultFinanceCatalog.MISC_EXPENSE_CATEGORY }?.id
-                                ?: categories.firstOrNull()?.id
-
-                            if (targetCategoryId != null) {
-                                app.repository.confirmExpenseReason(
-                                    transactionId = txId,
-                                    categoryId = targetCategoryId,
-                                    subcategoryId = matchedSub?.id,
-                                    reasonText = replyText
-                                )
+                                    app.repository.confirmTransactionReason(
+                                        transactionId = txId,
+                                        categoryId = matchedCategory?.id ?: matchedSub?.categoryId,
+                                        subcategoryId = matchedSub?.id,
+                                        reasonText = replyText
+                                    )
+                                }
                                 NotificationManagerCompat.from(context).cancel(notificationId)
                             }
                         }

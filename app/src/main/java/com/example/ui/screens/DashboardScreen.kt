@@ -1,5 +1,10 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -26,6 +31,7 @@ import androidx.compose.material.icons.rounded.AccountBalanceWallet
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.NotificationsActive
@@ -35,11 +41,15 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -98,17 +108,30 @@ fun DashboardScreen(
     transactions: List<TransactionEntity>,
     pendingExpenses: List<TransactionEntity>,
     preferences: UserPreferenceEntity,
+    isBusy: Boolean = false,
     onAddTransaction: () -> Unit,
     onOpenAccounts: () -> Unit,
     onOpenSmsHub: () -> Unit,
+    onOpenPendingReasons: () -> Unit = {},
     onOpenReports: () -> Unit,
     onOpenTransactions: () -> Unit,
     onOpenAnalytics: () -> Unit,
     onToggleCalendar: () -> Unit,
+    onCompleteReasonOnboarding: (importSmsNow: Boolean) -> Unit = {},
     onConfirmReason: (TransactionEntity) -> Unit,
+    onSkipReason: (Long) -> Unit = {},
     onEditTransaction: (TransactionEntity) -> Unit
 ) {
+    val context = LocalContext.current
     var drillDownState by remember { mutableStateOf<Pair<String, List<TransactionEntity>>?>(null) }
+
+    val onboardingPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val hasRead = grants[Manifest.permission.READ_SMS] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED
+        onCompleteReasonOnboarding(hasRead)
+    }
 
     val validTx = remember(transactions) {
         transactions.filter { it.status != TransactionStatus.FAILED }
@@ -195,6 +218,79 @@ fun DashboardScreen(
                             color = MaterialTheme.colorScheme.onPrimaryContainer,
                             fontWeight = FontWeight.SemiBold
                         )
+                    }
+                }
+            }
+        }
+
+        // First-Install Reason Categorization Setup Card (quiet, non-intrusive onboarding)
+        if (!preferences.hasCompletedReasonOnboarding) {
+            item {
+                Surface(
+                    modifier = Modifier.fillMaxWidth().testTag("first_install_reason_onboarding_card"),
+                    shape = RoundedCornerShape(18.dp),
+                    color = ElectricBlue.copy(alpha = 0.10f),
+                    border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.45f))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                Icons.Rounded.AutoAwesome,
+                                contentDescription = "Transaction reason setup",
+                                tint = ElectricBlue,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Know What Every Transaction Was For",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Text(
+                            text = "BirrFlow can import your existing bank & wallet SMS and gently ask you to categorize incoming and outgoing transactions. Historical records are organized into a quiet queue — never interrupting you with dozens of popups during setup.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    val hasRead = ContextCompat.checkSelfPermission(
+                                        context,
+                                        Manifest.permission.READ_SMS
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                    if (hasRead) {
+                                        onCompleteReasonOnboarding(true)
+                                    } else {
+                                        val perms = buildList {
+                                            add(Manifest.permission.READ_SMS)
+                                            add(Manifest.permission.RECEIVE_SMS)
+                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                                add(Manifest.permission.POST_NOTIFICATIONS)
+                                            }
+                                        }.toTypedArray()
+                                        onboardingPermLauncher.launch(perms)
+                                    }
+                                },
+                                enabled = !isBusy,
+                                modifier = Modifier.weight(1.3f).testTag("onboarding_import_enable_btn")
+                            ) {
+                                Text("Import SMS & Enable")
+                            }
+                            OutlinedButton(
+                                onClick = { onCompleteReasonOnboarding(false) },
+                                enabled = !isBusy,
+                                modifier = Modifier.weight(0.9f).testTag("onboarding_skip_btn")
+                            ) {
+                                Text("Not Now")
+                            }
+                        }
                     }
                 }
             }
@@ -416,35 +512,84 @@ fun DashboardScreen(
             }
         }
 
-        // Pending Expense Confirmations Alert Card
+        // Pending Transaction Reasons Queue Card (Incoming & Outgoing with completion indicator)
         if (pendingExpenses.isNotEmpty()) {
             item {
+                val totalCategorizable = validTx.count { !it.isInternalTransfer }
+                val categorizedCount = (totalCategorizable - pendingExpenses.size).coerceAtLeast(0)
+                val progress = if (totalCategorizable > 0) {
+                    (categorizedCount.toFloat() / totalCategorizable.toFloat()).coerceIn(0f, 1f)
+                } else 0f
+                val outPending = pendingExpenses.count { it.type == TransactionType.EXPENSE }
+                val inPending = pendingExpenses.count { it.type == TransactionType.INCOME }
+
                 Surface(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().testTag("dashboard_pending_reasons_card"),
                     shape = RoundedCornerShape(18.dp),
-                    color = AmberPending.copy(alpha = 0.12f),
+                    color = AmberPending.copy(alpha = 0.11f),
                     border = BorderStroke(1.dp, AmberPending.copy(alpha = 0.55f))
                 ) {
                     Column(
                         modifier = Modifier.padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                Icons.Rounded.NotificationsActive,
-                                contentDescription = "Pending reasons",
-                                tint = AmberPending,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "${pendingExpenses.size} Pending Expense Confirmation(s)",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = AmberPending,
-                                fontWeight = FontWeight.Bold
-                            )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    Icons.Rounded.NotificationsActive,
+                                    contentDescription = "Pending transaction reasons",
+                                    tint = AmberPending,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column {
+                                    Text(
+                                        text = "${pendingExpenses.size} Pending Reason(s)",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = AmberPending,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = "$categorizedCount of $totalCategorizable categorized (${(progress * 100).toInt()}%)",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            FilledTonalButton(
+                                onClick = onOpenPendingReasons,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.testTag("dashboard_open_pending_queue_btn")
+                            ) {
+                                Text("Open Queue", style = MaterialTheme.typography.labelMedium)
+                            }
                         }
+
+                        LinearProgressIndicator(
+                            progress = { progress },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(4.dp)),
+                            color = ElectricBlue,
+                            trackColor = MaterialTheme.colorScheme.surfaceVariant
+                        )
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (outPending > 0) BadgePill("$outPending Outgoing", CoralExpense)
+                            if (inPending > 0) BadgePill("$inPending Incoming", EmeraldIncome)
+                        }
+
                         pendingExpenses.take(3).forEach { pendingTx ->
+                            val isIncoming = pendingTx.type == TransactionType.INCOME
+                            val txAccent = if (isIncoming) EmeraldIncome else CoralExpense
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
                                 color = MaterialTheme.colorScheme.surface
@@ -457,25 +602,44 @@ fun DashboardScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = if (isIncoming) Icons.Rounded.ArrowDownward else Icons.Rounded.ArrowUpward,
+                                                contentDescription = if (isIncoming) "Incoming" else "Outgoing",
+                                                tint = txAccent,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                            Text(
+                                                text = pendingTx.displayCounterpartyName,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
                                         Text(
-                                            text = pendingTx.displayCounterpartyName,
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            text = "${pendingTx.bankName} • ${formatCurrency(pendingTx.amount, pendingTx.currency)}",
+                                            text = "${pendingTx.bankName} • ${if (isIncoming) "+" else "-"}${formatCurrency(pendingTx.amount, pendingTx.currency)}",
                                             style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFontFamily),
-                                            color = CoralExpense
+                                            color = txAccent
                                         )
                                     }
-                                    Button(
-                                        onClick = { onConfirmReason(pendingTx) },
-                                        colors = ButtonDefaults.buttonColors(containerColor = AmberPending),
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                                    ) {
-                                        Text("Select Reason", color = Color.Black, style = MaterialTheme.typography.labelMedium)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        TextButton(
+                                            onClick = { onSkipReason(pendingTx.id) },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                        ) {
+                                            Text("Later", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                        Button(
+                                            onClick = { onConfirmReason(pendingTx) },
+                                            colors = ButtonDefaults.buttonColors(containerColor = AmberPending),
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                        ) {
+                                            Text("Answer", color = Color.Black, style = MaterialTheme.typography.labelMedium)
+                                        }
                                     }
                                 }
                             }
@@ -649,7 +813,7 @@ fun DashboardScreen(
                     calendarSystem = preferences.calendarSystem,
                     currencyCode = preferences.currencyCode,
                     onClick = { onEditTransaction(tx) },
-                    onConfirmReasonClick = if (tx.status == TransactionStatus.PENDING_REASON && tx.type == TransactionType.EXPENSE && !tx.isInternalTransfer) {
+                    onConfirmReasonClick = if (tx.needsReason) {
                         { onConfirmReason(tx) }
                     } else null
                 )

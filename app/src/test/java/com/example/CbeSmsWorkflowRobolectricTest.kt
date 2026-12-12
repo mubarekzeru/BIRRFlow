@@ -149,7 +149,7 @@ class CbeSmsWorkflowRobolectricTest {
     }
 
     @Test
-    fun `format 2 incoming CBE SMS saves automatically without expense notification and supports assigning income category later`() = runTest {
+    fun `format 2 incoming CBE SMS saves cleanly, queues for incoming reason with distinguishable notification, and preserves details when categorized`() = runTest {
         repo.ensureDefaultsSeeded()
 
         val outcome = processor.processIncomingSms(
@@ -164,7 +164,7 @@ class CbeSmsWorkflowRobolectricTest {
 
         assertEquals(TransactionType.INCOME, saved.type)
         assertEquals(TransactionSubtype.TRANSFER, saved.transactionSubtype)
-        assertEquals(TransactionStatus.CONFIRMED, saved.status)
+        assertEquals(TransactionStatus.PENDING_REASON, saved.status)
         assertEquals(2200.00, saved.amount, 0.001)
         assertEquals(2200.00, saved.totalAmount, 0.001)
         assertEquals("Mohamed Awol Ahmed", saved.counterpartyName)
@@ -174,21 +174,30 @@ class CbeSmsWorkflowRobolectricTest {
         assertEquals("CBE", saved.bankName)
         assertNull(saved.categoryId)
 
-        // Incoming transaction MUST NOT trigger an expense reason notification
+        // Incoming transaction triggers a clearly distinguishable INCOMING reason notification (not outgoing)
         val posted = Shadows.shadowOf(systemNotificationManager).allNotifications
-        assertEquals(0, posted.size)
+        assertEquals(1, posted.size)
+        val extras = posted.first().extras
+        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
+        val body = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
+        assertTrue("Title should clearly identify Incoming transaction: $title", title.contains("Incoming") && title.contains("2,200.00"))
+        assertTrue("Title must not say Outgoing: $title", !title.contains("Outgoing"))
+        assertTrue("Body should display sender name: $body", body.contains("Mohamed Awol Ahmed"))
 
-        // User assigns an income category later while preserving sender name and details
+        // User confirms an income category later while preserving sender name and details
         val rentIncomeCat = repo.getAllIncomeCategoriesOnce().first { it.name == "የቤት ኪራይ" }
-        repo.updateTransaction(
-            saved.copy(
-                categoryId = rentIncomeCat.id,
-                categoryNameSnapshot = rentIncomeCat.name
-            )
+        repo.confirmTransactionReason(
+            transactionId = saved.id,
+            categoryId = rentIncomeCat.id,
+            subcategoryId = null,
+            reasonText = "Monthly house rent",
+            notes = ""
         )
         val updated = repo.getTransactionById(saved.id)!!
+        assertEquals(TransactionStatus.CONFIRMED, updated.status)
         assertEquals(rentIncomeCat.id, updated.categoryId)
         assertEquals("የቤት ኪራይ", updated.categoryNameSnapshot)
+        assertEquals("Monthly house rent", updated.reasonText)
         assertEquals("Mohamed Awol Ahmed", updated.counterpartyName)
         assertEquals("1********1937", updated.sourceAccount)
         assertEquals("1********6587", updated.destinationAccount)

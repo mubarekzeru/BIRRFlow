@@ -68,6 +68,7 @@ import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.ExpenseCategoriesScreen
 import com.example.ui.screens.IncomeCategoriesScreen
 import com.example.ui.screens.MoreHubScreen
+import com.example.ui.screens.PendingReasonsScreen
 import com.example.ui.screens.RecipientsAndMemoryScreen
 import com.example.ui.screens.RentalManagementScreen
 import com.example.ui.screens.ReportsAndExportScreen
@@ -80,6 +81,7 @@ object AppRoutes {
     const val DASHBOARD = "dashboard"
     const val ACCOUNTS = "accounts"
     const val TRANSACTIONS = "transactions"
+    const val PENDING_REASONS = "pending_reasons"
     const val RENTALS = "rentals"
     const val ANALYTICS = "analytics"
     const val MORE = "more"
@@ -162,7 +164,7 @@ private fun BirrFlowRoot(
     val accounts by viewModel.accounts.collectAsStateWithLifecycle()
     val portfolio by viewModel.portfolioSummary.collectAsStateWithLifecycle()
     val transactions by viewModel.transactions.collectAsStateWithLifecycle()
-    val pendingExpenses by viewModel.pendingExpenses.collectAsStateWithLifecycle()
+    val pendingReasons by viewModel.pendingReasons.collectAsStateWithLifecycle()
     val incomeCategories by viewModel.incomeCategories.collectAsStateWithLifecycle()
     val expenseCategories by viewModel.expenseCategories.collectAsStateWithLifecycle()
     val expenseSubcategories by viewModel.expenseSubcategories.collectAsStateWithLifecycle()
@@ -176,6 +178,7 @@ private fun BirrFlowRoot(
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
     val activeReasonTx by viewModel.activeReasonTx.collectAsStateWithLifecycle()
     val activeReasonSuggestions by viewModel.activeReasonSuggestions.collectAsStateWithLifecycle()
+    val activeSmartSuggestions by viewModel.activeSmartSuggestions.collectAsStateWithLifecycle()
     val importPreview by viewModel.importPreview.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
 
@@ -227,8 +230,8 @@ private fun BirrFlowRoot(
                             onClick = { navigateTopTab(item.route) },
                             icon = {
                                 BadgedBox(badge = {
-                                    if (item.route == AppRoutes.DASHBOARD && pendingExpenses.isNotEmpty()) {
-                                        Badge { Text(pendingExpenses.size.toString()) }
+                                    if (item.route == AppRoutes.DASHBOARD && pendingReasons.isNotEmpty()) {
+                                        Badge { Text(pendingReasons.size.toString()) }
                                     }
                                 }) {
                                     Icon(
@@ -253,6 +256,7 @@ private fun BirrFlowRoot(
                             title = {
                                 Text(
                                     text = when (currentRoute) {
+                                        AppRoutes.PENDING_REASONS -> "Pending Transaction Reasons"
                                         AppRoutes.RENTALS -> "Rental Management"
                                         AppRoutes.INCOME -> "Income Management"
                                         AppRoutes.EXPENSES -> "Expenses Management"
@@ -288,8 +292,8 @@ private fun BirrFlowRoot(
                                     modifier = Modifier.testTag("nav_${item.route}"),
                                     icon = {
                                         BadgedBox(badge = {
-                                            if (item.route == AppRoutes.DASHBOARD && pendingExpenses.isNotEmpty()) {
-                                                Badge { Text(pendingExpenses.size.toString()) }
+                                            if (item.route == AppRoutes.DASHBOARD && pendingReasons.isNotEmpty()) {
+                                                Badge { Text(pendingReasons.size.toString()) }
                                             }
                                         }) {
                                             Icon(
@@ -317,14 +321,16 @@ private fun BirrFlowRoot(
                             accounts = accounts,
                             portfolio = portfolio,
                             transactions = transactions,
-                            pendingExpenses = pendingExpenses,
+                            pendingExpenses = pendingReasons,
                             preferences = preferences,
+                            isBusy = isBusy,
                             onAddTransaction = {
                                 addTxDefaultType = TransactionType.EXPENSE
                                 showAddTxDialog = true
                             },
                             onOpenAccounts = { navigateTopTab(AppRoutes.ACCOUNTS) },
                             onOpenSmsHub = { navController.navigate(AppRoutes.SMS_HUB) },
+                            onOpenPendingReasons = { navController.navigate(AppRoutes.PENDING_REASONS) },
                             onOpenReports = { navController.navigate(AppRoutes.REPORTS) },
                             onOpenTransactions = { navigateTopTab(AppRoutes.TRANSACTIONS) },
                             onOpenAnalytics = { navigateTopTab(AppRoutes.ANALYTICS) },
@@ -336,8 +342,30 @@ private fun BirrFlowRoot(
                                 }
                                 viewModel.setCalendarSystem(next)
                             },
+                            onCompleteReasonOnboarding = { importNow ->
+                                viewModel.completeReasonOnboarding(importSmsNow = importNow)
+                            },
                             onConfirmReason = { viewModel.openReasonSelection(it) },
+                            onSkipReason = viewModel::skipTransactionReason,
                             onEditTransaction = { editingTx = it }
+                        )
+                    }
+
+                    composable(AppRoutes.PENDING_REASONS) {
+                        PendingReasonsScreen(
+                            allTransactions = transactions,
+                            pendingReasons = pendingReasons,
+                            expenseCategories = expenseCategories,
+                            expenseSubcategories = expenseSubcategories,
+                            incomeCategories = incomeCategories,
+                            preferences = preferences,
+                            isBusy = isBusy,
+                            loadSuggestions = viewModel::loadSmartSuggestionsFor,
+                            onConfirmSingle = viewModel::confirmTransactionReason,
+                            onBatchConfirm = viewModel::batchConfirmTransactionReasons,
+                            onSkip = viewModel::skipTransactionReason,
+                            onOpenReasonDialog = { viewModel.openReasonSelection(it) },
+                            onScanInbox = { viewModel.scanDeviceSmsInbox(forceFullScan = true) }
                         )
                     }
 
@@ -441,7 +469,7 @@ private fun BirrFlowRoot(
 
                     composable(AppRoutes.MORE) {
                         MoreHubScreen(
-                            pendingExpenseCount = pendingExpenses.size,
+                            pendingExpenseCount = pendingReasons.size,
                             accountCount = accounts.size,
                             onNavigate = { route ->
                                 if (PrimaryTabs.any { it.route == route }) {
@@ -516,6 +544,7 @@ private fun BirrFlowRoot(
                             isBusy = isBusy,
                             onToggleAutoDetect = viewModel::setSmsAutoDetect,
                             onToggleNotifications = viewModel::setNotificationsEnabled,
+                            onToggleAskReasons = viewModel::setAskTransactionReasonEnabled,
                             onScanInbox = { viewModel.scanDeviceSmsInbox(forceFullScan = true) },
                             onProcessManualSms = { sender, body ->
                                 viewModel.processManualSms(sender, body, triggerNotification = true)
@@ -540,17 +569,20 @@ private fun BirrFlowRoot(
         }
     }
 
-    // Global Smart Expense Reason Confirmation Dialog
+    // Global Interactive Transaction Reason Dialog (Incoming & Outgoing, Add or Edit)
     activeReasonTx?.let { tx ->
         ConfirmExpenseReasonDialog(
             transaction = tx,
             suggestions = activeReasonSuggestions,
+            smartSuggestions = activeSmartSuggestions,
             expenseCategories = expenseCategories,
             expenseSubcategories = expenseSubcategories,
+            incomeCategories = incomeCategories,
             currencyCode = tx.currency.ifBlank { preferences.currencyCode },
             onDismiss = viewModel::dismissReasonSelection,
+            onSkipLater = { viewModel.skipTransactionReason(tx.id) },
             onConfirm = { catId, subId, reasonText, notes, manualRecipient ->
-                viewModel.confirmExpenseReason(tx.id, catId, subId, reasonText, notes, manualRecipient)
+                viewModel.confirmTransactionReason(tx.id, catId, subId, reasonText, notes, manualRecipient)
             }
         )
     }
