@@ -18,8 +18,8 @@ android {
     applicationId = "com.aistudio.cbemoneytracker.kfxpzm"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = 2
+    versionName = "1.0.1"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -217,4 +217,38 @@ tasks.matching {
 }.configureEach {
   dependsOn(ensureDebugKeystore)
 }
+
+// Produces a clearly named standalone APK copy (e.g. dist/BirrFlow-v1.0.1.apk)
+// without changing Android's default output path (app/build/outputs/apk/debug/app-debug.apk)
+// or altering any signing configuration.
+abstract class ExportNamedApkTask : DefaultTask() {
+  @get:org.gradle.api.tasks.InputFile
+  @get:org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.RELATIVE)
+  abstract val sourceApk: RegularFileProperty
+
+  @get:org.gradle.api.tasks.OutputFile
+  abstract val targetApk: RegularFileProperty
+
+  @org.gradle.api.tasks.TaskAction
+  fun exportApk() {
+    val src = sourceApk.get().asFile
+    if (!src.exists() || src.length() == 0L) {
+      throw org.gradle.api.GradleException("Source APK missing or empty: ${src.absolutePath}")
+    }
+    val dst = targetApk.get().asFile
+    dst.parentFile?.mkdirs()
+    src.copyTo(dst, overwrite = true)
+    logger.lifecycle("Exported standalone APK: ${dst.absolutePath} (${dst.length()} bytes)")
+  }
+}
+
+val birrFlowVersionName: String = android.defaultConfig.versionName ?: "1.0.1"
+val exportNamedDebugApk by tasks.registering(ExportNamedApkTask::class) {
+  group = "distribution"
+  description = "Copies the signed debug APK to dist/BirrFlow-v${birrFlowVersionName}.apk without moving the default output."
+  dependsOn("assembleDebug")
+  sourceApk.set(layout.buildDirectory.file("outputs/apk/debug/app-debug.apk"))
+  targetApk.set(rootProject.layout.projectDirectory.file("dist/BirrFlow-v${birrFlowVersionName}.apk"))
+}
+
 

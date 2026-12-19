@@ -1,27 +1,51 @@
-# CBE Money Tracker
+# BirrFlow — Ethiopian Personal Finance Manager
 
-An offline-first native Android personal finance application built with **Kotlin**, **Jetpack Compose**, **Material 3**, and **Room**, tailored for **Commercial Bank of Ethiopia (CBE)** customers.
+An offline-first native Android multi-bank and multi-wallet personal finance application built with **Kotlin**, **Jetpack Compose**, **Material 3**, and **Room**, supporting Ethiopian banks and digital wallets with offline bundled institution logos.
 
-## Core Capabilities
+## Application Identity & Seamless Updates
 
-- **Automatic CBE SMS Transaction Tracking**: Parses incoming and outgoing CBE/CBE Birr SMS alerts locally (`CbeSmsParser` + `CbeSmsReceiver`), ignores failed/declined transfers and OTPs, prevents duplicates via reference numbers + SHA-256 hashes, preserves timestamps, and includes a zero-permission Manual SMS Paste & Sample Tester fallback.
-- **Smart Expense Reason Notifications & Smart Reason Memory**: Immediately notifies on outgoing CBE transfers with one-tap suggestion confirmation, inline quick reply, and detailed category selection. Dismissing a notification never loses the transaction (stored as `PENDING_REASON`). Remembers multiple reasons per recipient ranked by frequency and recency.
-- **Unified Expense Categories & Predefined Subcategories**: Ships with the 8 default categories (merging legacy `የጧት ዳቦ` and `የምሳና የራት ዳቦ` into `የምግብ`) and the 10 predefined subcategories under `አንዳንድ ወጪዎች`.
-- **Income & Rental Income Management**: Tracks default income streams (`የቤት ኪራይ`, `ደመወዝ`, `የደሴው ቤት`) plus custom sources, and provides a full Ethiopian-calendar rental register with tenants, expected rent, full/partial/unpaid/overdue tracking, and yearly reports.
-- **Ethiopian & Gregorian Calendar Engine**: Exact Julian Day Number bidirectional conversion supporting leap years (Pagume 5/6 days) and historical years (e.g., 2019 & 2020 E.C.).
-- **Financial Dashboard & Advanced Analytics**: Explicitly separates Calculated Tracked Balance from the latest CBE SMS Account Balance, renders native Compose charts, supports 14+ timeframes + custom date ranges + granular filters + side-by-side 2-period comparison.
-- **Offline Styled Excel (.xlsx) Export & Original Workbook Import**: Pure-Kotlin OOXML engine exporting up to 8 formatted worksheets (navy/blue headers, ETB formatting, frozen headers, auto-filters, Excel formulas, conditional formatting, and native charts) and importing the 4-sheet original Excel workbook (`የቤት ኪራይ መመዝገቢያ`, `ገቢና ወጪ`, `አንዳንድ ወጪዎች`, `summary of years`) with preview & confirmation.
-- **Privacy First**: 100% offline Room SQLite storage, zero internet permission, zero external AI/cloud uploads, local JSON backup & restore via Android Storage Access Framework.
+To ensure Android recognizes every new APK as an **in-place update** (preserving all Room database data, accounts, balances, transactions, categories, reasons, and settings):
 
-## Build & Test Commands
+- **Package ID (`applicationId`):** `com.aistudio.cbemoneytracker.kfxpzm` *(never change this)*
+- **Current Version:** `versionName = "1.0.1"`, `versionCode = 2` *(increment `versionCode` for every release)*
+- **Database:** `cbe_money_tracker.db` (Room schema v6, explicit lossless migrations `1→2→3→4→5→6`, zero destructive fallbacks)
+- **Debug/Preview Persistent Signing Key:** `debug.keystore` (restored from `debug.keystore.base64` on clean CI runners by `ensureDebugKeystore`)
+  - SHA-256 fingerprint: `3F:DC:C8:5D:8B:EB:E9:CE:4A:F1:66:33:7F:7B:BE:01:C9:8A:7D:84:F8:FF:54:5F:76:DF:0D:A5:B3:FB:40:29`
+
+> **Important:** Android refuses to install an APK signed with a *different* certificate over an existing installation (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`). If your phone currently has BirrFlow installed from the persistent debug key above, future in-place updates must continue using that same key. Always export a local backup (`Settings → Export Backup`) before ever migrating to a new release upload keystore.
+
+## Build, Test & Standalone APK Export
 
 ```bash
 # Run all unit and Robolectric tests
 ./gradlew :app:testDebugUnitTest
 
-# Build Debug APK
+# Build default debug APK (app/build/outputs/apk/debug/app-debug.apk)
 ./gradlew :app:assembleDebug
 
-# Build Release APK (requires upload keystore environment variables)
-./gradlew :app:assembleRelease
+# Build and export named standalone APK (dist/BirrFlow-v1.0.1.apk)
+./gradlew :app:exportNamedDebugApk
 ```
+
+## Direct APK Download (GitHub Releases)
+
+GitHub Actions **Artifacts** are always wrapped in a `.zip` file by GitHub. To receive a **direct, unzipped `.apk` download link** (`BirrFlow-v1.0.1.apk`):
+
+1. Push a version tag (e.g. `git tag v1.0.1 && git push origin v1.0.1`), **or**
+2. Trigger **Build & Verify BirrFlow APK** manually with `publish_release = true`.
+
+The workflow verifies `applicationId`, `versionCode`, archive integrity, and the signing certificate SHA-256 fingerprint before attaching the standalone `.apk` directly to the GitHub Release.
+
+## Creating a Dedicated Release Upload Keystore (Optional)
+
+For Play Store distribution or migrating to a private release signing identity:
+
+```bash
+keytool -genkeypair -v -keystore my-upload-key.jks \
+  -keyalg RSA -keysize 2048 -validity 10000 -alias upload
+```
+
+Store the keystore file and passwords **outside Git** (never commit `*.jks` or secrets):
+- Set `KEYSTORE_PATH`, `STORE_PASSWORD`, and `KEY_PASSWORD` in your CI Secrets / environment.
+- Back up `my-upload-key.jks` and its passwords securely—losing it prevents updating Play Store or release-signed installs.
+- Run `./gradlew :app:assembleRelease` once those variables are configured.
