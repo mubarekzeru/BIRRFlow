@@ -25,16 +25,23 @@ To ensure Android recognizes every new APK as an **in-place update** (preserving
 
 # Build and export named standalone APK (dist/BirrFlow-v1.0.1.apk)
 ./gradlew :app:exportNamedDebugApk
+
+# Strictly verify APK integrity, package ID, versionCode, and signing SHA-256
+./scripts/verify_apk.sh
 ```
 
 ## Direct APK Download (GitHub Releases)
 
 GitHub Actions **Artifacts** are always wrapped in a `.zip` file by GitHub. To receive a **direct, unzipped `.apk` download link** (`BirrFlow-v1.0.1.apk`):
 
-1. Push a version tag (e.g. `git tag v1.0.1 && git push origin v1.0.1`), **or**
-2. Trigger **Build & Verify BirrFlow APK** manually with `publish_release = true`.
+1. Configure repository secrets under **Settings → Secrets and variables → Actions**:
+   - `DEBUG_KEYSTORE_BASE64` — base64-encoded contents of your original `debug.keystore` (prevents CI from ever generating a random throwaway key).
+   - *(Optional)* `EXPECTED_SIGNING_SHA256` — override the pinned certificate SHA-256 fingerprint if migrating keys.
+   - *(Optional variable)* `PREVIOUS_VERSION_CODE` — minimum prior `versionCode` to enforce increments (defaults to `1`).
+2. Push a version tag (e.g. `git tag v1.0.1 && git push origin v1.0.1`), **or**
+3. Trigger **Build & Verify BirrFlow APK** manually with `publish_release = true`.
 
-The workflow verifies `applicationId`, `versionCode`, archive integrity, and the signing certificate SHA-256 fingerprint before attaching the standalone `.apk` directly to the GitHub Release.
+The workflow restores the persistent keystore (failing fast if missing rather than regenerating), runs `./scripts/verify_apk.sh`, and attaches the standalone `.apk` directly to a GitHub Release.
 
 ## Creating a Dedicated Release Upload Keystore (Optional)
 

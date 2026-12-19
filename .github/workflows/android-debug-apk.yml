@@ -31,11 +31,40 @@ jobs:
           distribution: temurin
           java-version: '21'
 
+      - name: Restore persistent signing keystore (fail fast instead of regenerating)
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+          DEBUG_KEYSTORE_PASSWORD: ${{ secrets.DEBUG_KEYSTORE_PASSWORD }}
+          DEBUG_KEY_ALIAS: ${{ secrets.DEBUG_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          STORE_PASS="${DEBUG_KEYSTORE_PASSWORD:-android}"
+          KEY_ALIAS="${DEBUG_KEY_ALIAS:-androiddebugkey}"
+
+          if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+            printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > debug.keystore
+            echo "Restored persistent signing keystore from GitHub Secret (DEBUG_KEYSTORE_BASE64)."
+          elif [ -f debug.keystore ] && [ -s debug.keystore ]; then
+            echo "Reusing existing workspace debug.keystore."
+          elif [ -f debug.keystore.base64 ] && [ -s debug.keystore.base64 ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+            echo "Restored persistent signing keystore from debug.keystore.base64."
+            echo "::warning::For stronger security on public repos, store this keystore in GitHub Secret DEBUG_KEYSTORE_BASE64 instead of tracking debug.keystore.base64 in git."
+          else
+            echo "::error::No persistent signing keystore found! Refusing to let Gradle generate a random throwaway key that breaks in-place updates."
+            echo "Add your original keystore (base64-encoded) as repository secret DEBUG_KEYSTORE_BASE64 under Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+          # Verify the restored keystore is readable and print its PUBLIC certificate fingerprint only.
+          keytool -list -v -keystore debug.keystore -storepass "$STORE_PASS" -alias "$KEY_ALIAS" \
+            | grep -E "Alias name:|Owner:|Valid from:|SHA256:"
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Make Gradle wrapper executable
-        run: chmod +x ./gradlew
+      - name: Make scripts executable
+        run: chmod +x ./gradlew ./scripts/verify_apk.sh
 
       - name: Run automated unit and Robolectric tests
         run: ./gradlew :app:testDebugUnitTest
@@ -47,32 +76,9 @@ jobs:
         id: verify_apk
         env:
           EXPECTED_APP_ID: com.aistudio.cbemoneytracker.kfxpzm
-          EXPECTED_SHA256: 3fdcc85d8bebe9ce4af166337f7bbe01c98a7d84f8ff545f76df0da5b3fb4029
-        run: |
-          APK_PATH=$(ls -1 dist/BirrFlow-v*.apk | head -n 1)
-          test -f "$APK_PATH"
-          test -f app/build/outputs/apk/debug/app-debug.apk
-          unzip -tq "$APK_PATH"
-
-          AAPT2=$(find "$ANDROID_SDK_ROOT/build-tools" -maxdepth 2 -type f -name aapt2 | sort -V | tail -n 1)
-          APKSIGNER=$(find "$ANDROID_SDK_ROOT/build-tools" -maxdepth 2 -type f -name apksigner | sort -V | tail -n 1)
-
-          BADGING=$("$AAPT2" dump badging "$APK_PATH" | head -n 1)
-          echo "Badging: $BADGING"
-          echo "$BADGING" | grep -q "name='$EXPECTED_APP_ID'"
-
-          VERSION_CODE=$(echo "$BADGING" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p")
-          VERSION_NAME=$(echo "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")
-
-          CERT_OUT=$("$APKSIGNER" verify --print-certs "$APK_PATH")
-          echo "$CERT_OUT"
-          echo "$CERT_OUT" | grep -qi "$EXPECTED_SHA256"
-
-          echo "apk_path=$APK_PATH" >> "$GITHUB_OUTPUT"
-          echo "apk_name=$(basename "$APK_PATH")" >> "$GITHUB_OUTPUT"
-          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
-          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
-          ls -lh "$APK_PATH"
+          EXPECTED_SHA256: ${{ secrets.EXPECTED_SIGNING_SHA256 || vars.EXPECTED_SIGNING_SHA256 || '3fdcc85d8bebe9ce4af166337f7bbe01c98a7d84f8ff545f76df0da5b3fb4029' }}
+          PREVIOUS_VERSION_CODE: ${{ vars.PREVIOUS_VERSION_CODE || '1' }}
+        run: ./scripts/verify_apk.sh
 
       - name: Upload standalone APK artifact (note - GitHub Actions wraps artifacts in zip)
         uses: actions/upload-artifact@v4
@@ -92,7 +98,7 @@ jobs:
           body: |
             Direct Android APK download (no ZIP extraction required):
             - File: `${{ steps.verify_apk.outputs.apk_name }}`
-            - Package ID: `com.aistudio.cbemoneytracker.kfxpzm`
+            - Package ID: `${{ steps.verify_apk.outputs.app_id }}`
             - Version: `${{ steps.verify_apk.outputs.version_name }}` (`versionCode ${{ steps.verify_apk.outputs.version_code }}`)
-            - Signing SHA-256: `3fdcc85d8bebe9ce4af166337f7bbe01c98a7d84f8ff545f76df0da5b3fb4029`
+            - Signing SHA-256: `${{ steps.verify_apk.outputs.cert_sha256 }}`
             Installs seamlessly over existing BirrFlow builds signed with the same persistent certificate while preserving all Room database records.
