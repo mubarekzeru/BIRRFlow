@@ -67,6 +67,7 @@ import com.example.ui.screens.AnalyticsScreen
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.ExpenseCategoriesScreen
 import com.example.ui.screens.IncomeCategoriesScreen
+import com.example.ui.screens.ManualTransferLinkDialog
 import com.example.ui.screens.MoreHubScreen
 import com.example.ui.screens.PendingReasonsScreen
 import com.example.ui.screens.RecipientsAndMemoryScreen
@@ -165,6 +166,8 @@ private fun BirrFlowRoot(
     val portfolio by viewModel.portfolioSummary.collectAsStateWithLifecycle()
     val transactions by viewModel.transactions.collectAsStateWithLifecycle()
     val pendingReasons by viewModel.pendingReasons.collectAsStateWithLifecycle()
+    val skippedReasons by viewModel.skippedReasons.collectAsStateWithLifecycle()
+    val reasonQueueStats by viewModel.reasonQueueStats.collectAsStateWithLifecycle()
     val incomeCategories by viewModel.incomeCategories.collectAsStateWithLifecycle()
     val expenseCategories by viewModel.expenseCategories.collectAsStateWithLifecycle()
     val expenseSubcategories by viewModel.expenseSubcategories.collectAsStateWithLifecycle()
@@ -180,12 +183,14 @@ private fun BirrFlowRoot(
     val activeReasonSuggestions by viewModel.activeReasonSuggestions.collectAsStateWithLifecycle()
     val activeSmartSuggestions by viewModel.activeSmartSuggestions.collectAsStateWithLifecycle()
     val importPreview by viewModel.importPreview.collectAsStateWithLifecycle()
+    val excelPreview by viewModel.excelPreviewSnapshot.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     var showAddTxDialog by remember { mutableStateOf(false) }
     var addTxDefaultType by remember { mutableStateOf(TransactionType.EXPENSE) }
     var editingTx by remember { mutableStateOf<TransactionEntity?>(null) }
+    var linkingTx by remember { mutableStateOf<TransactionEntity?>(null) }
 
     LaunchedEffect(Unit) {
         viewModel.runIncrementalAutoDiscoveryIfNeeded()
@@ -322,6 +327,7 @@ private fun BirrFlowRoot(
                             portfolio = portfolio,
                             transactions = transactions,
                             pendingExpenses = pendingReasons,
+                            reasonStats = reasonQueueStats,
                             preferences = preferences,
                             isBusy = isBusy,
                             onAddTransaction = {
@@ -355,6 +361,8 @@ private fun BirrFlowRoot(
                         PendingReasonsScreen(
                             allTransactions = transactions,
                             pendingReasons = pendingReasons,
+                            skippedReasons = skippedReasons,
+                            reasonStats = reasonQueueStats,
                             expenseCategories = expenseCategories,
                             expenseSubcategories = expenseSubcategories,
                             incomeCategories = incomeCategories,
@@ -364,6 +372,8 @@ private fun BirrFlowRoot(
                             onConfirmSingle = viewModel::confirmTransactionReason,
                             onBatchConfirm = viewModel::batchConfirmTransactionReasons,
                             onSkip = viewModel::skipTransactionReason,
+                            onPassAll = viewModel::passAllPendingReasons,
+                            onUnskip = viewModel::unskipTransactionReason,
                             onOpenReasonDialog = { viewModel.openReasonSelection(it) },
                             onScanInbox = { viewModel.scanDeviceSmsInbox(forceFullScan = true) }
                         )
@@ -401,7 +411,10 @@ private fun BirrFlowRoot(
                                 showAddTxDialog = true
                             },
                             onEditTransaction = { editingTx = it },
-                            onConfirmReason = { viewModel.openReasonSelection(it) }
+                            onConfirmReason = { viewModel.openReasonSelection(it) },
+                            loadLinkCandidates = viewModel::loadManualTransferLinkCandidates,
+                            onLinkTransfer = viewModel::linkTransactionsAsTransfer,
+                            onUnlinkTransfer = viewModel::unlinkInternalTransfer
                         )
                     }
 
@@ -420,7 +433,10 @@ private fun BirrFlowRoot(
                                 showAddTxDialog = true
                             },
                             onEditTransaction = { editingTx = it },
-                            onConfirmReason = { viewModel.openReasonSelection(it) }
+                            onConfirmReason = { viewModel.openReasonSelection(it) },
+                            loadLinkCandidates = viewModel::loadManualTransferLinkCandidates,
+                            onLinkTransfer = viewModel::linkTransactionsAsTransfer,
+                            onUnlinkTransfer = viewModel::unlinkInternalTransfer
                         )
                     }
 
@@ -439,7 +455,10 @@ private fun BirrFlowRoot(
                                 showAddTxDialog = true
                             },
                             onEditTransaction = { editingTx = it },
-                            onConfirmReason = { viewModel.openReasonSelection(it) }
+                            onConfirmReason = { viewModel.openReasonSelection(it) },
+                            loadLinkCandidates = viewModel::loadManualTransferLinkCandidates,
+                            onLinkTransfer = viewModel::linkTransactionsAsTransfer,
+                            onUnlinkTransfer = viewModel::unlinkInternalTransfer
                         )
                     }
 
@@ -523,12 +542,26 @@ private fun BirrFlowRoot(
                     composable(AppRoutes.REPORTS) {
                         ReportsAndExportScreen(
                             reports = reports,
+                            accounts = accounts,
                             preferences = preferences,
+                            excelPreview = excelPreview,
                             importPreview = importPreview,
                             isBusy = isBusy,
-                            onGenerateReport = { scope, period, cal, onGen ->
-                                viewModel.generateExcelReport(scope, period, cal, onGenerated = onGen)
+                            onPreviewReport = { scope, period, cal, startMs, endMs, acctId, typeFilter ->
+                                viewModel.buildExcelPreview(
+                                    reportType = scope,
+                                    period = period,
+                                    calendarSystem = cal,
+                                    customStartMillis = startMs,
+                                    customEndMillis = endMs,
+                                    bankFilterAccountId = acctId,
+                                    typeFilter = typeFilter
+                                )
                             },
+                            onConfirmExportSnapshot = { snapshot, onGen ->
+                                viewModel.exportConfirmedPreview(snapshot, onGenerated = onGen)
+                            },
+                            onDismissExcelPreview = viewModel::dismissExcelPreview,
                             onSaveFileToUri = viewModel::copyFileToUri,
                             onDeleteReport = viewModel::deleteReport,
                             onPickExcelForImport = viewModel::analyzeExcelWorkbookUri,
@@ -603,6 +636,14 @@ private fun BirrFlowRoot(
                     editingTx = null
                 }
             },
+            onRequestLinkTransfer = { tx ->
+                editingTx = null
+                linkingTx = tx
+            },
+            onRequestUnlinkTransfer = { id ->
+                viewModel.unlinkInternalTransfer(id)
+                editingTx = null
+            },
             onSave = { type, amount, counterparty, catId, subId, reason, notes, ref, accountId, isInternal ->
                 val cur = editingTx
                 if (cur == null) {
@@ -612,6 +653,19 @@ private fun BirrFlowRoot(
                 }
                 showAddTxDialog = false
                 editingTx = null
+            }
+        )
+    }
+
+    linkingTx?.let { sourceTx ->
+        ManualTransferLinkDialog(
+            sourceTx = sourceTx,
+            calendarSystem = preferences.calendarSystem,
+            loadCandidates = viewModel::loadManualTransferLinkCandidates,
+            onDismiss = { linkingTx = null },
+            onSelectPartner = { partnerId ->
+                viewModel.linkTransactionsAsTransfer(sourceTx.id, partnerId)
+                linkingTx = null
             }
         )
     }

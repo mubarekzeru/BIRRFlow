@@ -302,13 +302,17 @@ class TransactionReasonWorkflowRobolectricTest {
 
         assertEquals(4, repo.getPendingReasonsOnce().size)
 
-        // 1. Skip tx1 -> remains in pending queue, does NOT save fake reason, and moves behind unskipped items
+        // 1. Skip tx1 -> removed from active pending queue, moved to skipped list, kept in ledger, no fake reason saved
         repo.skipTransactionReason(tx1.id)
         val afterSkip = repo.getPendingReasonsOnce()
-        assertEquals(4, afterSkip.size)
-        assertEquals("Skipped item should move to the end of the queue", tx1.id, afterSkip.last().id)
-        assertTrue(afterSkip.last().reasonSkippedAt > 0L)
-        assertNull(afterSkip.last().categoryId)
+        val skippedList = repo.getSkippedReasonsOnce()
+        assertEquals(3, afterSkip.size)
+        assertFalse("Skipped item should leave active pending queue", afterSkip.any { it.id == tx1.id })
+        assertEquals(1, skippedList.size)
+        assertEquals(tx1.id, skippedList.first().id)
+        assertTrue(skippedList.first().reasonSkippedAt > 0L)
+        assertNull(skippedList.first().categoryId)
+        assertTrue("Transaction must remain in ledger", repo.getAllTransactionsOnce().any { it.id == tx1.id })
 
         // 2. Confirm tx1 with CUSTOM REASON ONLY (no category selected)
         repo.confirmTransactionReason(

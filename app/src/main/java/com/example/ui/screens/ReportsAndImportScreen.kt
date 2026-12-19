@@ -1,11 +1,14 @@
 package com.example.ui.screens
 
+import android.app.DatePickerDialog
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -13,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -23,23 +27,28 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FileUpload
+import androidx.compose.material.icons.rounded.Preview
 import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -47,31 +56,45 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
+import com.example.calendar.EthiopianCalendar
+import com.example.data.db.AccountEntity
 import com.example.data.db.CalendarSystem
 import com.example.data.db.ReportRecordEntity
 import com.example.data.db.ReportType
+import com.example.data.db.TransactionType
 import com.example.data.db.UserPreferenceEntity
 import com.example.domain.AnalyticsPeriod
+import com.example.excel.ExcelReportSnapshot
+import com.example.excel.ExportTypeFilter
 import com.example.excel.WorkbookImportPreview
 import com.example.ui.components.BadgePill
 import com.example.ui.components.EmptyStateCard
+import com.example.ui.components.InstitutionLogo
 import com.example.ui.components.SectionCard
+import com.example.ui.components.formatCurrency
 import com.example.ui.theme.AmberPending
 import com.example.ui.theme.CoralExpense
 import com.example.ui.theme.ElectricBlueBright
 import com.example.ui.theme.EmeraldIncome
+import com.example.ui.theme.MonoFontFamily
 import java.io.File
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
 private val ReportScopeOptions = listOf(
-    ReportType.COMPLETE to "Complete (8 Sheets)",
+    ReportType.COMPLETE to "Complete (6 Sheets)",
     ReportType.INCOME_ONLY to "Income Only",
     ReportType.EXPENSES_ONLY to "Expenses Only",
     ReportType.RENTAL_ONLY to "Rental Only",
@@ -81,10 +104,23 @@ private val ReportScopeOptions = listOf(
 @Composable
 fun ReportsAndExportScreen(
     reports: List<ReportRecordEntity>,
+    accounts: List<AccountEntity> = emptyList(),
     preferences: UserPreferenceEntity,
+    excelPreview: ExcelReportSnapshot? = null,
     importPreview: WorkbookImportPreview?,
     isBusy: Boolean,
-    onGenerateReport: (reportType: String, period: AnalyticsPeriod, calendarSystem: String, onGenerated: (File) -> Unit) -> Unit,
+    onPreviewReport: (
+        reportType: String,
+        period: AnalyticsPeriod,
+        calendarSystem: String,
+        customStartMillis: Long?,
+        customEndMillis: Long?,
+        bankFilterAccountId: Long?,
+        typeFilter: ExportTypeFilter
+    ) -> Unit = { _, _, _, _, _, _, _ -> },
+    onConfirmExportSnapshot: (snapshot: ExcelReportSnapshot, onGenerated: (File) -> Unit) -> Unit = { _, _ -> },
+    onDismissExcelPreview: () -> Unit = {},
+    onGenerateReport: (reportType: String, period: AnalyticsPeriod, calendarSystem: String, onGenerated: (File) -> Unit) -> Unit = { _, _, _, _ -> },
     onSaveFileToUri: (File, Uri) -> Unit,
     onDeleteReport: (ReportRecordEntity) -> Unit,
     onPickExcelForImport: (Uri) -> Unit,
@@ -94,8 +130,27 @@ fun ReportsAndExportScreen(
     val context = LocalContext.current
     var selectedScope by remember { mutableStateOf(ReportType.COMPLETE) }
     var selectedPeriod by remember { mutableStateOf(AnalyticsPeriod.ALL_TIME) }
+    var customStartMillis by remember {
+        mutableStateOf(
+            Calendar.getInstance().apply {
+                add(Calendar.DAY_OF_YEAR, -30)
+                set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0)
+            }.timeInMillis
+        )
+    }
+    var customEndMillis by remember {
+        mutableStateOf(
+            Calendar.getInstance().apply {
+                set(Calendar.HOUR_OF_DAY, 23); set(Calendar.MINUTE, 59); set(Calendar.SECOND, 59)
+            }.timeInMillis
+        )
+    }
+    var selectedAccountId by remember { mutableStateOf<Long?>(null) }
+    var selectedTypeFilter by remember { mutableStateOf(ExportTypeFilter.ALL) }
     var selectedCalendar by remember(preferences.calendarSystem) { mutableStateOf(preferences.calendarSystem) }
     var pendingSaveFile by remember { mutableStateOf<File?>(null) }
+
+    val dateDisplayFmt = remember { SimpleDateFormat("MMM d, yyyy", Locale.US) }
 
     val createXlsxLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
@@ -115,6 +170,27 @@ fun ReportsAndExportScreen(
         }
     }
 
+    fun pickDate(initialMillis: Long, endOfDay: Boolean, onPicked: (Long) -> Unit) {
+        val cal = Calendar.getInstance().apply { timeInMillis = initialMillis }
+        DatePickerDialog(
+            context,
+            { _, year, month, day ->
+                val picked = Calendar.getInstance().apply {
+                    set(year, month, day)
+                    if (endOfDay) {
+                        set(Calendar.HOUR_OF_DAY, 23); set(Calendar.MINUTE, 59); set(Calendar.SECOND, 59); set(Calendar.MILLISECOND, 999)
+                    } else {
+                        set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+                    }
+                }
+                onPicked(picked.timeInMillis)
+            },
+            cal.get(Calendar.YEAR),
+            cal.get(Calendar.MONTH),
+            cal.get(Calendar.DAY_OF_MONTH)
+        ).show()
+    }
+
     fun shareFile(file: File) {
         if (!file.exists()) return
         val authority = "${context.packageName}.fileprovider"
@@ -122,14 +198,14 @@ fun ReportsAndExportScreen(
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             putExtra(Intent.EXTRA_STREAM, contentUri)
-            putExtra(Intent.EXTRA_SUBJECT, "BirrFlow Excel Report")
+            putExtra(Intent.EXTRA_SUBJECT, "BirrFlow Excel Statement")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        context.startActivity(Intent.createChooser(intent, "Share Excel Report"))
+        context.startActivity(Intent.createChooser(intent, "Share Excel Statement"))
     }
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize().testTag("reports_screen"),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
@@ -137,18 +213,18 @@ fun ReportsAndExportScreen(
             Column {
                 Text("Reports & Excel Hub", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                 Text(
-                    "Generate offline styled .xlsx workbooks with formulas & charts, or import your original Excel workbook",
+                    "Preview your exact financial statement before downloading a 6-worksheet offline .xlsx workbook",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }
 
-        // Excel Export Builder Card
+        // Excel Export Builder Card (Preview FIRST, never auto-download)
         item {
             SectionCard(
-                title = "Generate Excel Report (.xlsx)",
-                subtitle = "100% offline • Frozen blue headers • ETB formatting • Formulas & native charts"
+                title = "Export Financial Statement (.xlsx)",
+                subtitle = "Financial Summary • All Transactions • Income • Expenses • Internal Transfers • Account Balances"
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("Report Scope", style = MaterialTheme.typography.labelLarge)
@@ -162,14 +238,86 @@ fun ReportsAndExportScreen(
                         }
                     }
 
+                    Text("Filter by Transaction Type", style = MaterialTheme.typography.labelLarge)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(ExportTypeFilter.entries) { filter ->
+                            FilterChip(
+                                selected = selectedTypeFilter == filter,
+                                onClick = { selectedTypeFilter = filter },
+                                label = { Text(filter.label) },
+                                modifier = Modifier.testTag("export_type_filter_${filter.name.lowercase(Locale.US)}")
+                            )
+                        }
+                    }
+
+                    if (accounts.isNotEmpty()) {
+                        Text("Filter by Bank / Wallet", style = MaterialTheme.typography.labelLarge)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            item {
+                                FilterChip(
+                                    selected = selectedAccountId == null,
+                                    onClick = { selectedAccountId = null },
+                                    label = { Text("All Banks & Wallets") }
+                                )
+                            }
+                            items(accounts, key = { it.id }) { acct ->
+                                FilterChip(
+                                    selected = selectedAccountId == acct.id,
+                                    onClick = { selectedAccountId = if (selectedAccountId == acct.id) null else acct.id },
+                                    leadingIcon = {
+                                        InstitutionLogo(
+                                            institutionId = acct.institutionId,
+                                            fallbackName = acct.institutionName,
+                                            size = 18.dp
+                                        )
+                                    },
+                                    label = { Text("${acct.institutionName.take(18)} (${acct.currency})") }
+                                )
+                            }
+                        }
+                    }
+
                     Text("Reporting Period", style = MaterialTheme.typography.labelLarge)
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        items(AnalyticsPeriod.entries.filter { it != AnalyticsPeriod.CUSTOM }) { period ->
+                        items(AnalyticsPeriod.entries) { period ->
                             FilterChip(
                                 selected = selectedPeriod == period,
                                 onClick = { selectedPeriod = period },
                                 label = { Text(period.label) }
                             )
+                        }
+                    }
+
+                    if (selectedPeriod == AnalyticsPeriod.CUSTOM) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    pickDate(customStartMillis, endOfDay = false) { picked ->
+                                        customStartMillis = picked
+                                        if (customEndMillis < picked) customEndMillis = picked + 86_399_999L
+                                    }
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Rounded.CalendarMonth, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("From: ${dateDisplayFmt.format(Date(customStartMillis))}", style = MaterialTheme.typography.labelSmall)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    pickDate(customEndMillis, endOfDay = true) { picked ->
+                                        customEndMillis = maxOf(picked, customStartMillis)
+                                    }
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Rounded.CalendarMonth, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("To: ${dateDisplayFmt.format(Date(customEndMillis))}", style = MaterialTheme.typography.labelSmall)
+                            }
                         }
                     }
 
@@ -187,39 +335,34 @@ fun ReportsAndExportScreen(
                         )
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        Button(
-                            onClick = {
-                                onGenerateReport(selectedScope, selectedPeriod, selectedCalendar) { generated ->
-                                    pendingSaveFile = generated
-                                    createXlsxLauncher.launch(generated.name)
-                                }
-                            },
-                            enabled = !isBusy,
-                            modifier = Modifier.weight(1f).testTag("export_excel_save_btn")
-                        ) {
-                            if (isBusy) {
-                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                            } else {
-                                Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(18.dp))
-                            }
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Generate & Save")
+                    Button(
+                        onClick = {
+                            onPreviewReport(
+                                selectedScope,
+                                selectedPeriod,
+                                selectedCalendar,
+                                if (selectedPeriod == AnalyticsPeriod.CUSTOM) customStartMillis else null,
+                                if (selectedPeriod == AnalyticsPeriod.CUSTOM) customEndMillis else null,
+                                selectedAccountId,
+                                selectedTypeFilter
+                            )
+                        },
+                        enabled = !isBusy,
+                        modifier = Modifier.fillMaxWidth().testTag("preview_excel_report_btn")
+                    ) {
+                        if (isBusy) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
+                        } else {
+                            Icon(Icons.Rounded.Preview, contentDescription = null, modifier = Modifier.size(18.dp))
                         }
-                        OutlinedButton(
-                            onClick = {
-                                onGenerateReport(selectedScope, selectedPeriod, selectedCalendar) { generated ->
-                                    shareFile(generated)
-                                }
-                            },
-                            enabled = !isBusy,
-                            modifier = Modifier.weight(1f).testTag("export_excel_share_btn")
-                        ) {
-                            Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Generate & Share")
-                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Preview Report Before Download")
                     }
+                    Text(
+                        text = "BirrFlow shows a complete in-app statement preview before creating or downloading the Excel file.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
         }
@@ -269,7 +412,7 @@ fun ReportsAndExportScreen(
                 EmptyStateCard(
                     icon = Icons.Rounded.Description,
                     title = "No Generated Reports Yet",
-                    subtitle = "Tap Generate & Save above to create a full 8-worksheet styled Excel report offline."
+                    subtitle = "Tap Preview Report Before Download above to review and export a styled 6-worksheet Excel statement offline."
                 )
             }
         } else {
@@ -322,6 +465,26 @@ fun ReportsAndExportScreen(
         }
 
         item { Spacer(modifier = Modifier.height(72.dp)) }
+    }
+
+    // Complete In-App Excel Preview Modal (Single Source of Truth before Download)
+    excelPreview?.let { snapshot ->
+        ExcelExportPreviewDialog(
+            snapshot = snapshot,
+            isBusy = isBusy,
+            onDismiss = onDismissExcelPreview,
+            onConfirmDownload = {
+                onConfirmExportSnapshot(snapshot) { generated ->
+                    pendingSaveFile = generated
+                    createXlsxLauncher.launch(generated.name)
+                }
+            },
+            onConfirmShare = {
+                onConfirmExportSnapshot(snapshot) { generated ->
+                    shareFile(generated)
+                }
+            }
+        )
     }
 
     // Import Review & Confirmation Dialog
@@ -392,5 +555,415 @@ fun ReportsAndExportScreen(
                 OutlinedButton(onClick = onDismissImportPreview) { Text("Cancel") }
             }
         )
+    }
+}
+
+@Composable
+private fun ExcelExportPreviewDialog(
+    snapshot: ExcelReportSnapshot,
+    isBusy: Boolean,
+    onDismiss: () -> Unit,
+    onConfirmDownload: () -> Unit,
+    onConfirmShare: () -> Unit
+) {
+    val useEth = snapshot.calendarSystem == CalendarSystem.ETHIOPIAN
+    val netColor = if (snapshot.netCashFlow >= 0) EmeraldIncome else CoralExpense
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 24.dp)
+                .heightIn(max = 760.dp)
+                .testTag("excel_preview_dialog"),
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 6.dp
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                // Header
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Excel Statement Preview",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold
+                        )
+                        TextButton(onClick = onDismiss) { Text("Close") }
+                    }
+                    Text(
+                        text = snapshot.title,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = ElectricBlueBright
+                    )
+                    Text(
+                        text = "${snapshot.periodLabel} • ${snapshot.bankFilterLabel} • ${snapshot.typeFilter.label}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                HorizontalDivider()
+
+                // Scrollable Body matching exact XLSX content
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false),
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    // Summary Totals
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                PreviewMetricTile(
+                                    label = "Total Income",
+                                    value = formatCurrency(snapshot.totalIncome, snapshot.currencyCode),
+                                    color = EmeraldIncome,
+                                    modifier = Modifier.weight(1f).testTag("preview_total_income")
+                                )
+                                PreviewMetricTile(
+                                    label = "Total Expenses",
+                                    value = formatCurrency(snapshot.totalExpenses, snapshot.currencyCode),
+                                    color = CoralExpense,
+                                    modifier = Modifier.weight(1f).testTag("preview_total_expenses")
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                PreviewMetricTile(
+                                    label = "Net Cash Flow",
+                                    value = formatCurrency(snapshot.netCashFlow, snapshot.currencyCode),
+                                    color = netColor,
+                                    modifier = Modifier.weight(1f).testTag("preview_net_cash_flow")
+                                )
+                                PreviewMetricTile(
+                                    label = "Transactions",
+                                    value = snapshot.filteredTransactions.size.toString(),
+                                    subtitle = "${snapshot.incomeCount} in • ${snapshot.expenseCount} out • ${snapshot.internalTransfers.size} xfer",
+                                    color = ElectricBlueBright,
+                                    modifier = Modifier.weight(1f).testTag("preview_tx_count")
+                                )
+                            }
+                        }
+                    }
+
+                    // Included Worksheets Pill Strip
+                    if (snapshot.reportType == ReportType.COMPLETE) {
+                        item {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    "6 Included Excel Worksheets",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    items(
+                                        listOf(
+                                            "Financial Summary",
+                                            "All Transactions",
+                                            "Income",
+                                            "Expenses",
+                                            "Internal Transfers",
+                                            "Account Balances"
+                                        )
+                                    ) { sheetName ->
+                                        BadgePill(sheetName, ElectricBlueBright)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Bank & Wallet Breakdown
+                    if (snapshot.accountBreakdowns.isNotEmpty()) {
+                        item {
+                            Text(
+                                "Bank & Wallet Breakdown (${snapshot.accountBreakdowns.size})",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        items(snapshot.accountBreakdowns) { b ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    InstitutionLogo(
+                                        institutionId = b.institutionId,
+                                        fallbackName = b.institutionName,
+                                        size = 34.dp
+                                    )
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Text(
+                                                "${b.institutionName} — ${b.accountName}",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                b.currentBalance?.let { formatCurrency(it, b.currency) } ?: "Not synced",
+                                                style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFontFamily),
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                        Text(
+                                            "In: ${formatCurrency(b.externalIncome, b.currency)} • Out: ${formatCurrency(b.externalExpenses, b.currency)} • ${b.transferCount} transfer leg(s) • ${b.transactionCount} tx",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Transaction Details Preview
+                    item {
+                        Text(
+                            "Transaction Details (${snapshot.filteredTransactions.size})",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+
+                    if (snapshot.filteredTransactions.isEmpty()) {
+                        item {
+                            Text(
+                                "No transactions match the selected filters and date range.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    } else {
+                        items(snapshot.filteredTransactions.take(100), key = { it.id }) { tx ->
+                            val dir = snapshot.directionByTxId[tx.id]
+                            val isTransfer = tx.isInternalTransfer
+                            val isIncome = tx.type == TransactionType.INCOME
+                            val accent = when {
+                                isTransfer -> ElectricBlueBright
+                                isIncome -> EmeraldIncome
+                                else -> CoralExpense
+                            }
+                            val dateStr = EthiopianCalendar.formatDateForSystem(
+                                epochMillis = tx.timestampEpochMillis,
+                                useEthiopian = useEth,
+                                ethYear = tx.ethiopianYear.takeIf { it > 0 },
+                                ethMonth = tx.ethiopianMonth.takeIf { it in 1..13 },
+                                ethDay = tx.ethiopianDay.takeIf { it in 1..30 }
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        InstitutionLogo(
+                                            institutionId = tx.institutionId,
+                                            fallbackName = tx.bankName,
+                                            size = 26.dp
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = dir?.description ?: tx.displayCounterpartyName,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = formatCurrency(tx.amount, tx.currency),
+                                            style = MaterialTheme.typography.labelLarge.copy(fontFamily = MonoFontFamily),
+                                            color = accent,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                    if (dir != null) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            if (isTransfer) {
+                                                Icon(
+                                                    Icons.Rounded.SwapHoriz,
+                                                    contentDescription = "Internal transfer",
+                                                    tint = ElectricBlueBright,
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                            }
+                                            Text(
+                                                text = "FROM: ${dir.sendingInstitution}  →  TO: ${dir.receivingInstitution}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (isTransfer) ElectricBlueBright else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = "$dateStr • ${dir?.transactionTypeLabel ?: tx.type} • ${dir?.reasonOrCategory ?: "-"}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        if (dir != null && dir.reference != "-") {
+                                            Text(
+                                                text = dir.reference,
+                                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                    if (tx.debugSmsRedacted.isNotBlank()) {
+                                        var showSms by remember(tx.id) { mutableStateOf(false) }
+                                        TextButton(
+                                            onClick = { showSms = !showSms },
+                                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                                        ) {
+                                            Text(
+                                                if (showSms) "Hide original SMS" else "View original SMS (audit)",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = ElectricBlueBright
+                                            )
+                                        }
+                                        if (showSms) {
+                                            Text(
+                                                text = tx.debugSmsRedacted,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (snapshot.filteredTransactions.size > 100) {
+                            item {
+                                Text(
+                                    "+ ${snapshot.filteredTransactions.size - 100} more transaction(s) will be included in the downloaded Excel file.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider()
+                // Confirm & Download / Share Actions
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onConfirmShare,
+                        enabled = !isBusy,
+                        modifier = Modifier.weight(1f).testTag("confirm_share_excel_btn")
+                    ) {
+                        Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Share")
+                    }
+                    Button(
+                        onClick = onConfirmDownload,
+                        enabled = !isBusy,
+                        modifier = Modifier.weight(1.5f).testTag("confirm_download_excel_btn")
+                    ) {
+                        if (isBusy) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
+                        } else {
+                            Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                        }
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Confirm & Download")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PreviewMetricTile(
+    label: String,
+    value: String,
+    color: Color,
+    subtitle: String? = null,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(color.copy(alpha = 0.09f))
+            .padding(10.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                value,
+                style = MaterialTheme.typography.titleSmall.copy(fontFamily = MonoFontFamily),
+                color = color,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(subtitle, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
     }
 }

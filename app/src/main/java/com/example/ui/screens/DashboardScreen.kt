@@ -75,7 +75,9 @@ import com.example.data.db.UserPreferenceEntity
 import com.example.domain.AnalyticsEngine
 import com.example.domain.AnalyticsFilter
 import com.example.domain.AnalyticsPeriod
+import com.example.domain.InternalTransferEngine
 import com.example.domain.PortfolioSummary
+import com.example.domain.ReasonQueueStats
 import com.example.ui.components.BadgePill
 import com.example.ui.components.CategoryDonutChart
 import com.example.ui.components.ChartDrillDownDialog
@@ -107,6 +109,7 @@ fun DashboardScreen(
     portfolio: PortfolioSummary,
     transactions: List<TransactionEntity>,
     pendingExpenses: List<TransactionEntity>,
+    reasonStats: ReasonQueueStats = remember(transactions) { InternalTransferEngine.computeReasonStats(transactions) },
     preferences: UserPreferenceEntity,
     isBusy: Boolean = false,
     onAddTransaction: () -> Unit,
@@ -139,11 +142,12 @@ fun DashboardScreen(
     val activeAccounts = remember(accounts) {
         accounts.filter { it.accountStatus == AccountStatus.ACTIVE }
     }
-    val allTimeAnalytics = remember(validTx, preferences.calendarSystem) {
-        AnalyticsEngine.analyze(validTx, AnalyticsFilter(period = AnalyticsPeriod.ALL_TIME), preferences.calendarSystem)
+    val txByIdAll = remember(validTx) { validTx.associateBy { it.id } }
+    val allTimeAnalytics = remember(validTx, accounts, preferences.calendarSystem) {
+        AnalyticsEngine.analyze(validTx, AnalyticsFilter(period = AnalyticsPeriod.ALL_TIME), preferences.calendarSystem, accounts = accounts)
     }
-    val monthlyAnalytics = remember(validTx, preferences.calendarSystem) {
-        AnalyticsEngine.analyze(validTx, AnalyticsFilter(period = AnalyticsPeriod.THIS_MONTH), preferences.calendarSystem)
+    val monthlyAnalytics = remember(validTx, accounts, preferences.calendarSystem) {
+        AnalyticsEngine.analyze(validTx, AnalyticsFilter(period = AnalyticsPeriod.THIS_MONTH), preferences.calendarSystem, accounts = accounts)
     }
 
     val primaryTotal = portfolio.primaryCurrencyTotal(preferences.currencyCode)
@@ -515,11 +519,9 @@ fun DashboardScreen(
         // Pending Transaction Reasons Queue Card (Incoming & Outgoing with completion indicator)
         if (pendingExpenses.isNotEmpty()) {
             item {
-                val totalCategorizable = validTx.count { !it.isInternalTransfer }
-                val categorizedCount = (totalCategorizable - pendingExpenses.size).coerceAtLeast(0)
-                val progress = if (totalCategorizable > 0) {
-                    (categorizedCount.toFloat() / totalCategorizable.toFloat()).coerceIn(0f, 1f)
-                } else 0f
+                val totalCategorizable = reasonStats.categorizableTotal
+                val categorizedCount = reasonStats.categorizedTransactions
+                val progress = reasonStats.completionFraction
                 val outPending = pendingExpenses.count { it.type == TransactionType.EXPENSE }
                 val inPending = pendingExpenses.count { it.type == TransactionType.INCOME }
 
@@ -585,6 +587,9 @@ fun DashboardScreen(
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             if (outPending > 0) BadgePill("$outPending Outgoing", CoralExpense)
                             if (inPending > 0) BadgePill("$inPending Incoming", EmeraldIncome)
+                            if (reasonStats.skippedTransactions > 0) {
+                                BadgePill("${reasonStats.skippedTransactions} Skipped", AmberPending)
+                            }
                         }
 
                         pendingExpenses.take(3).forEach { pendingTx ->
@@ -808,12 +813,16 @@ fun DashboardScreen(
             }
         } else {
             items(validTx.take(6), key = { it.id }) { tx ->
+                val dir = remember(tx, accounts, txByIdAll) {
+                    InternalTransferEngine.resolveDirection(tx, accounts, txByIdAll)
+                }
                 TransactionRowItem(
                     transaction = tx,
                     calendarSystem = preferences.calendarSystem,
                     currencyCode = preferences.currencyCode,
+                    direction = dir,
                     onClick = { onEditTransaction(tx) },
-                    onConfirmReasonClick = if (tx.needsReason) {
+                    onConfirmReasonClick = if (tx.needsReason || tx.isSkippedReason) {
                         { onConfirmReason(tx) }
                     } else null
                 )

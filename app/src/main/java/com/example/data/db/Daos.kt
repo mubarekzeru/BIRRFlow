@@ -19,7 +19,7 @@ interface TransactionDao {
     @Query("SELECT * FROM transactions WHERE id = :id LIMIT 1")
     suspend fun getById(id: Long): TransactionEntity?
 
-    @Query("SELECT * FROM transactions WHERE status = 'PENDING_REASON' AND type = 'EXPENSE' AND isInternalTransfer = 0 ORDER BY CASE WHEN reasonSkippedAt = 0 THEN 0 ELSE 1 END ASC, timestampEpochMillis DESC, id DESC")
+    @Query("SELECT * FROM transactions WHERE status = 'PENDING_REASON' AND type = 'EXPENSE' AND isInternalTransfer = 0 AND reasonSkippedAt = 0 ORDER BY timestampEpochMillis DESC, id DESC")
     fun observePendingExpenses(): Flow<List<TransactionEntity>>
 
     @Query(
@@ -27,8 +27,8 @@ interface TransactionDao {
         SELECT * FROM transactions
         WHERE status = 'PENDING_REASON'
           AND isInternalTransfer = 0
-        ORDER BY CASE WHEN reasonSkippedAt = 0 THEN 0 ELSE 1 END ASC,
-                 timestampEpochMillis DESC,
+          AND reasonSkippedAt = 0
+        ORDER BY timestampEpochMillis DESC,
                  id DESC
         """
     )
@@ -39,15 +39,52 @@ interface TransactionDao {
         SELECT * FROM transactions
         WHERE status = 'PENDING_REASON'
           AND isInternalTransfer = 0
-        ORDER BY CASE WHEN reasonSkippedAt = 0 THEN 0 ELSE 1 END ASC,
-                 timestampEpochMillis DESC,
+          AND reasonSkippedAt = 0
+        ORDER BY timestampEpochMillis DESC,
                  id DESC
         """
     )
     suspend fun getPendingReasonsOnce(): List<TransactionEntity>
 
+    @Query(
+        """
+        SELECT * FROM transactions
+        WHERE status = 'PENDING_REASON'
+          AND isInternalTransfer = 0
+          AND reasonSkippedAt > 0
+        ORDER BY reasonSkippedAt DESC,
+                 timestampEpochMillis DESC,
+                 id DESC
+        """
+    )
+    fun observeSkippedReasons(): Flow<List<TransactionEntity>>
+
+    @Query(
+        """
+        SELECT * FROM transactions
+        WHERE status = 'PENDING_REASON'
+          AND isInternalTransfer = 0
+          AND reasonSkippedAt > 0
+        ORDER BY reasonSkippedAt DESC,
+                 timestampEpochMillis DESC,
+                 id DESC
+        """
+    )
+    suspend fun getSkippedReasonsOnce(): List<TransactionEntity>
+
     @Query("UPDATE transactions SET reasonSkippedAt = :skippedAt WHERE id = :txId")
     suspend fun markReasonSkipped(txId: Long, skippedAt: Long)
+
+    @Query(
+        """
+        UPDATE transactions
+        SET reasonSkippedAt = :skippedAt
+        WHERE status = 'PENDING_REASON'
+          AND isInternalTransfer = 0
+          AND reasonSkippedAt = 0
+        """
+    )
+    suspend fun passAllPendingReasons(skippedAt: Long): Int
 
     @Query(
         """
@@ -77,7 +114,7 @@ interface TransactionDao {
     @Query("UPDATE transactions SET accountId = NULL WHERE accountId = :accountId")
     suspend fun unlinkAccountFromTransactions(accountId: Long)
 
-    @Query("UPDATE transactions SET isInternalTransfer = :isInternal, linkedTransferId = :linkedId, status = CASE WHEN :isInternal = 1 THEN 'CONFIRMED' ELSE status END WHERE id = :txId")
+    @Query("UPDATE transactions SET isInternalTransfer = :isInternal, linkedTransferId = :linkedId, status = CASE WHEN :isInternal = 1 THEN 'CONFIRMED' ELSE status END, reasonSkippedAt = CASE WHEN :isInternal = 1 THEN 0 ELSE reasonSkippedAt END WHERE id = :txId")
     suspend fun setInternalTransferLink(txId: Long, isInternal: Boolean, linkedId: Long?)
 
     @Query(
@@ -90,7 +127,7 @@ interface TransactionDao {
           AND isInternalTransfer = 0
           AND ABS(timestampEpochMillis - :timestampMillis) <= :windowMillis
         ORDER BY ABS(timestampEpochMillis - :timestampMillis) ASC
-        LIMIT 15
+        LIMIT 25
         """
     )
     suspend fun findPotentialTransferCounterparts(
@@ -103,6 +140,9 @@ interface TransactionDao {
 
     @Query("SELECT * FROM transactions WHERE referenceNumber = :ref AND referenceNumber != '' LIMIT 1")
     suspend fun findByReference(ref: String): TransactionEntity?
+
+    @Query("SELECT * FROM transactions WHERE referenceNumber = :ref AND referenceNumber != '' AND status != 'FAILED'")
+    suspend fun findAllByReference(ref: String): List<TransactionEntity>
 
     @Query("SELECT * FROM transactions WHERE smsHash = :hash AND smsHash != '' LIMIT 1")
     suspend fun findBySmsHash(hash: String): TransactionEntity?

@@ -1,6 +1,7 @@
 package com.example.domain
 
 import com.example.calendar.EthiopianCalendar
+import com.example.data.db.AccountEntity
 import com.example.data.db.CalendarSystem
 import com.example.data.db.DefaultFinanceCatalog
 import com.example.data.db.TransactionEntity
@@ -107,7 +108,8 @@ data class AnalyticsResult(
     val dailySeries: List<TimeSeriesPoint>,
     val monthlySeries: List<TimeSeriesPoint>,
     val savingsTrend: List<Pair<String, Double>>,
-    val balanceHistory: List<BalanceHistoryPoint> = emptyList()
+    val balanceHistory: List<BalanceHistoryPoint> = emptyList(),
+    val transferRouteBreakdown: List<CounterpartyBreakdown> = emptyList()
 )
 
 data class PeriodComparison(
@@ -254,7 +256,8 @@ object AnalyticsEngine {
         allTransactions: List<TransactionEntity>,
         filter: AnalyticsFilter,
         calendarSystem: String = CalendarSystem.ETHIOPIAN,
-        nowMillis: Long = System.currentTimeMillis()
+        nowMillis: Long = System.currentTimeMillis(),
+        accounts: List<AccountEntity> = emptyList()
     ): AnalyticsResult {
         val range = resolveRange(
             period = filter.period,
@@ -365,14 +368,14 @@ object AnalyticsEngine {
             .sortedByDescending { it.amount }
 
         val topRecipients = expenses
-            .groupBy { it.displayCounterpartyName }
+            .groupBy { InternalTransferEngine.resolveCounterpartyLabel(it) }
             .map { (name, list) ->
                 CounterpartyBreakdown(name = name, amount = list.sumOf { it.amount }, count = list.size)
             }
             .sortedByDescending { it.amount }
 
         val topSenders = incomes
-            .groupBy { it.displayCounterpartyName }
+            .groupBy { InternalTransferEngine.resolveCounterpartyLabel(it) }
             .map { (name, list) ->
                 CounterpartyBreakdown(name = name, amount = list.sumOf { it.amount }, count = list.size)
             }
@@ -464,11 +467,40 @@ object AnalyticsEngine {
                     timeLabel = tx.timeString,
                     balance = tx.accountBalanceAfter!!,
                     institutionId = tx.institutionId,
-                    institutionName = tx.bankName.ifBlank { "Account" },
+                    institutionName = InternalTransferEngine.resolveInstitutionDisplayName(tx.institutionId, tx.bankName),
                     currency = tx.currency,
                     transaction = tx
                 )
             }
+
+        val scopedTransferIds = allTransactions.asSequence()
+            .filter { tx ->
+                tx.status != TransactionStatus.FAILED &&
+                    tx.isInternalTransfer &&
+                    tx.timestampEpochMillis in range.startMillis..range.endMillis &&
+                    (filter.accountIdFilter == null || tx.accountId == filter.accountIdFilter) &&
+                    (filter.institutionIdFilter.isNullOrBlank() || tx.institutionId.equals(filter.institutionIdFilter, ignoreCase = true))
+            }
+            .flatMap { tx -> sequenceOf(tx.id, tx.linkedTransferId) }
+            .filterNotNull()
+            .toSet()
+
+        val transferRouteBreakdown = if (scopedTransferIds.isEmpty()) {
+            emptyList()
+        } else {
+            InternalTransferEngine.buildInternalTransferRecords(
+                transactions = allTransactions.filter { it.id in scopedTransferIds },
+                accounts = accounts
+            ).groupBy { it.directionLabel }
+                .map { (route, records) ->
+                    CounterpartyBreakdown(
+                        name = route,
+                        amount = records.sumOf { it.amount },
+                        count = records.size
+                    )
+                }
+                .sortedByDescending { it.amount }
+        }
 
         return AnalyticsResult(
             range = range,
@@ -493,7 +525,8 @@ object AnalyticsEngine {
             dailySeries = dailySeries,
             monthlySeries = monthlySeries,
             savingsTrend = savingsTrend,
-            balanceHistory = balanceHistory
+            balanceHistory = balanceHistory,
+            transferRouteBreakdown = transferRouteBreakdown
         )
     }
 

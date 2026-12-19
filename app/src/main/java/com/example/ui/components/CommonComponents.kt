@@ -66,8 +66,11 @@ import com.example.data.db.IncomeCategoryEntity
 import com.example.data.db.TransactionEntity
 import com.example.data.db.TransactionSource
 import com.example.data.db.TransactionStatus
+import com.example.data.db.TransactionSubtype
 import com.example.data.db.TransactionType
 import com.example.data.repository.SuggestedReason
+import com.example.domain.InternalTransferEngine
+import com.example.domain.StatementDirectionInfo
 import com.example.domain.TransactionReasonSuggestion
 import com.example.ui.theme.AmberPending
 import com.example.ui.theme.CoralExpense
@@ -212,10 +215,12 @@ fun TransactionRowItem(
     currencyCode: String,
     onClick: () -> Unit,
     onConfirmReasonClick: (() -> Unit)? = null,
+    direction: StatementDirectionInfo? = null,
     modifier: Modifier = Modifier
 ) {
     val isIncome = transaction.type == TransactionType.INCOME
     val isPending = transaction.needsReason
+    val isSkipped = transaction.isSkippedReason
     val txCurrency = transaction.currency.ifBlank { currencyCode }
     val accent = when {
         transaction.isInternalTransfer -> ElectricBlueBright
@@ -231,11 +236,21 @@ fun TransactionRowItem(
     )
     val categoryDisplay = when {
         transaction.isInternalTransfer -> "Internal Transfer"
+        isSkipped -> "Skipped"
         isPending -> if (isIncome) "Income • Pending reason" else "Expense • Pending reason"
         !isIncome -> DefaultFinanceCatalog.normalizeExpenseCategoryName(transaction.categoryNameSnapshot)
             .ifBlank { transaction.reasonText.ifBlank { "Expense" } }
         else -> transaction.categoryNameSnapshot
             .ifBlank { transaction.reasonText.ifBlank { "Income" } }
+    }
+    val primaryTitle = when {
+        direction != null && (
+            transaction.isInternalTransfer ||
+                (transaction.transactionSubtype != TransactionSubtype.DEBIT &&
+                    InternalTransferEngine.isUnidentifiedInstitutionName(transaction.counterpartyName))
+            ) ->
+            InternalTransferEngine.formatRouteLabel(direction.sendingInstitution, direction.receivingInstitution)
+        else -> transaction.displayCounterpartyName
     }
 
     Surface(
@@ -247,7 +262,11 @@ fun TransactionRowItem(
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(
             width = 1.dp,
-            color = if (isPending) AmberPending.copy(alpha = 0.55f) else MaterialTheme.colorScheme.outlineVariant
+            color = when {
+                isPending -> AmberPending.copy(alpha = 0.55f)
+                transaction.isInternalTransfer -> ElectricBlueBright.copy(alpha = 0.45f)
+                else -> MaterialTheme.colorScheme.outlineVariant
+            }
         )
     ) {
         Row(
@@ -258,13 +277,13 @@ fun TransactionRowItem(
         ) {
             InstitutionLogo(
                 institutionId = transaction.institutionId,
-                fallbackName = transaction.bankName.ifBlank { "Bank" },
+                fallbackName = transaction.bankName.ifBlank { InternalTransferEngine.OTHER_BANK_LABEL },
                 size = 42.dp
             )
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = transaction.displayCounterpartyName,
+                    text = primaryTitle,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
@@ -277,7 +296,7 @@ fun TransactionRowItem(
                 ) {
                     BadgePill(
                         text = categoryDisplay,
-                        color = if (isPending) AmberPending else accent
+                        color = if (isPending || isSkipped) AmberPending else accent
                     )
                     if (transaction.subcategoryNameSnapshot.isNotBlank() && !transaction.isInternalTransfer) {
                         BadgePill(
@@ -287,7 +306,7 @@ fun TransactionRowItem(
                     }
                     SourceMiniTag(source = transaction.source, bankName = transaction.bankName)
                 }
-                if (!isPending && transaction.reasonText.isNotBlank() &&
+                if (!isPending && !isSkipped && transaction.reasonText.isNotBlank() &&
                     !transaction.reasonText.equals(transaction.categoryNameSnapshot, ignoreCase = true)
                 ) {
                     Spacer(modifier = Modifier.height(2.dp))
@@ -327,11 +346,10 @@ fun TransactionRowItem(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                if (isPending && onConfirmReasonClick != null) {
+                if ((isPending || isSkipped) && onConfirmReasonClick != null) {
                     Spacer(modifier = Modifier.height(4.dp))
                     TextButton(
-                        onClick = onConfirmReasonClick,
-                        modifier = Modifier.height(32.dp)
+                        onClick = onConfirmReasonClick
                     ) {
                         Text("Add Reason", style = MaterialTheme.typography.labelSmall, color = AmberPending)
                     }
@@ -363,7 +381,7 @@ fun BadgePill(text: String, color: Color) {
 fun SourceMiniTag(source: String, bankName: String = "") {
     val label = when (source) {
         TransactionSource.CBE_SMS -> bankName.ifBlank { "CBE" } + " SMS"
-        TransactionSource.BANK_SMS -> bankName.ifBlank { "Bank" } + " SMS"
+        TransactionSource.BANK_SMS -> bankName.ifBlank { InternalTransferEngine.OTHER_BANK_LABEL } + " SMS"
         TransactionSource.EXCEL_IMPORT -> "Excel"
         else -> bankName.ifBlank { "Manual" }
     }
@@ -709,6 +727,8 @@ fun AddEditTransactionDialog(
     expenseSubcategories: List<ExpenseSubcategoryEntity>,
     onDismiss: () -> Unit,
     onDelete: ((Long) -> Unit)? = null,
+    onRequestLinkTransfer: ((TransactionEntity) -> Unit)? = null,
+    onRequestUnlinkTransfer: ((Long) -> Unit)? = null,
     onSave: (
         type: String,
         amount: Double,
@@ -791,6 +811,13 @@ fun AddEditTransactionDialog(
                             FilterChip(
                                 selected = selectedAccountId == acc.id,
                                 onClick = { selectedAccountId = acc.id },
+                                leadingIcon = {
+                                    InstitutionLogo(
+                                        institutionId = acc.institutionId,
+                                        fallbackName = acc.institutionName,
+                                        size = 18.dp
+                                    )
+                                },
                                 label = {
                                     Text(
                                         "${acc.institutionName.take(14)} (${acc.currency})",
@@ -833,6 +860,24 @@ fun AddEditTransactionDialog(
                         )
                     }
                     Switch(checked = isInternalTransfer, onCheckedChange = { isInternalTransfer = it })
+                }
+
+                if (existing != null) {
+                    if (existing.isInternalTransfer && onRequestUnlinkTransfer != null) {
+                        OutlinedButton(
+                            onClick = { onRequestUnlinkTransfer(existing.id) },
+                            modifier = Modifier.fillMaxWidth().testTag("edit_unlink_transfer_btn")
+                        ) {
+                            Text("Unlink Internal Transfer")
+                        }
+                    } else if (!existing.isInternalTransfer && onRequestLinkTransfer != null) {
+                        OutlinedButton(
+                            onClick = { onRequestLinkTransfer(existing) },
+                            modifier = Modifier.fillMaxWidth().testTag("edit_link_transfer_btn")
+                        ) {
+                            Text("Pair / Link with Another Account Transfer")
+                        }
+                    }
                 }
 
                 Text(

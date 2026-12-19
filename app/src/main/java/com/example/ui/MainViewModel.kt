@@ -27,9 +27,14 @@ import com.example.data.repository.SaveTransactionResult
 import com.example.data.repository.SuggestedReason
 import com.example.domain.AnalyticsEngine
 import com.example.domain.AnalyticsPeriod
+import com.example.domain.InternalTransferEngine
 import com.example.domain.PortfolioCalculator
 import com.example.domain.PortfolioSummary
+import com.example.domain.ReasonQueueStats
 import com.example.domain.TransactionReasonSuggestion
+import com.example.excel.ExcelReportBuilder
+import com.example.excel.ExcelReportSnapshot
+import com.example.excel.ExportTypeFilter
 import com.example.excel.WorkbookImportPreview
 import com.example.excel.XlsxWorkbookImporter
 import com.example.excel.XlsxWorkbookWriter
@@ -41,6 +46,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -67,6 +73,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val pendingReasons: StateFlow<List<TransactionEntity>> = repository.pendingReasons
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val skippedReasons: StateFlow<List<TransactionEntity>> = repository.skippedReasons
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val reasonQueueStats: StateFlow<ReasonQueueStats> = repository.transactions
+        .map { InternalTransferEngine.computeReasonStats(it) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ReasonQueueStats())
 
     val incomeCategories: StateFlow<List<IncomeCategoryEntity>> = repository.incomeCategories
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -120,6 +133,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _importPreview = MutableStateFlow<WorkbookImportPreview?>(null)
     val importPreview: StateFlow<WorkbookImportPreview?> = _importPreview.asStateFlow()
+
+    private val _excelPreviewSnapshot = MutableStateFlow<ExcelReportSnapshot?>(null)
+    val excelPreviewSnapshot: StateFlow<ExcelReportSnapshot?> = _excelPreviewSnapshot.asStateFlow()
 
     private val _isBusy = MutableStateFlow(false)
     val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
@@ -223,8 +239,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (_activeReasonTx.value?.id == txId) {
                 dismissReasonSelection()
             }
-            _statusBanner.value = "Moved to answer later"
+            _statusBanner.value = "Skipped — transaction kept in ledger (answer anytime)"
         }
+    }
+
+    fun passAllPendingReasons() {
+        viewModelScope.launch {
+            val count = repository.passAllPendingReasons()
+            dismissReasonSelection()
+            if (count > 0) {
+                notificationManager.cancelAllTransactionNotifications()
+                _statusBanner.value = "Cleared $count pending reason request(s). All transactions & balances preserved."
+            } else {
+                _statusBanner.value = "No pending reason requests to clear."
+            }
+        }
+    }
+
+    fun unskipTransactionReason(txId: Long) {
+        viewModelScope.launch {
+            repository.unskipTransactionReason(txId)
+            _statusBanner.value = "Returned transaction to pending reasons queue"
+        }
+    }
+
+    fun linkTransactionsAsTransfer(txIdA: Long, txIdB: Long) {
+        viewModelScope.launch {
+            val ok = repository.linkTransactionsAsTransfer(txIdA, txIdB)
+            _statusBanner.value = if (ok) {
+                "Linked as confirmed internal transfer (excluded from income/expenses)"
+            } else {
+                "Could not link — choose opposite-direction transactions in the same currency."
+            }
+        }
+    }
+
+    fun unlinkInternalTransfer(txId: Long) {
+        viewModelScope.launch {
+            repository.unlinkInternalTransfer(txId)
+            _statusBanner.value = "Unlinked internal transfer"
+        }
+    }
+
+    suspend fun loadManualTransferLinkCandidates(txId: Long): List<TransactionEntity> {
+        return repository.findManualTransferLinkCandidates(txId)
     }
 
     fun confirmExpenseReason(
@@ -610,7 +668,100 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _statusBanner.value = "Rent payment deleted"
     }
 
-    // ---- Excel Export ----
+    // ---- Excel Preview & Confirmed Export ----
+
+    fun buildExcelPreview(
+        reportType: String,
+        period: AnalyticsPeriod,
+        calendarSystem: String,
+        customStartMillis: Long? = null,
+        customEndMillis: Long? = null,
+        bankFilterAccountId: Long? = null,
+        typeFilter: ExportTypeFilter = ExportTypeFilter.ALL
+    ) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val allTx = repository.getAllTransactionsOnce()
+                val allAccounts = repository.getAllAccountsOnce()
+                val prefs = repository.getPreferencesOnce()
+                val authoritativeCbeBalance = FinanceRepository.resolveAuthoritativeCbeBalance(prefs, allTx)
+                val snapshot = withContext(Dispatchers.Default) {
+                    ExcelReportBuilder.buildSnapshot(
+                        allTransactions = allTx,
+                        accounts = allAccounts,
+                        reportType = reportType,
+                        period = period,
+                        customStartMillis = customStartMillis,
+                        customEndMillis = customEndMillis,
+                        calendarSystem = calendarSystem,
+                        currencyCode = prefs.currencyCode,
+                        bankFilterAccountId = bankFilterAccountId,
+                        typeFilter = typeFilter,
+                        latestCbeBalance = authoritativeCbeBalance
+                    )
+                }
+                _excelPreviewSnapshot.value = snapshot
+            } catch (e: Exception) {
+                _statusBanner.value = "Could not prepare preview: ${e.message ?: "unknown error"}"
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun dismissExcelPreview() {
+        _excelPreviewSnapshot.value = null
+    }
+
+    fun exportConfirmedPreview(
+        snapshot: ExcelReportSnapshot,
+        onGenerated: (File) -> Unit
+    ) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val allTenants = repository.getAllTenantsOnce()
+                val allRentals = repository.getAllRentalPaymentsOnce()
+
+                val reportsDir = File(app.filesDir, "reports").apply { mkdirs() }
+                val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                val fileName = "BirrFlow_Statement_${snapshot.reportType}_${stamp}.xlsx"
+                val outFile = File(reportsDir, fileName)
+
+                val exportRes = withContext(Dispatchers.IO) {
+                    FileOutputStream(outFile).use { fos ->
+                        XlsxWorkbookWriter.writeSnapshot(
+                            outputStream = fos,
+                            snapshot = snapshot,
+                            tenants = allTenants,
+                            rentalPayments = allRentals
+                        )
+                    }
+                }
+
+                repository.saveReportRecord(
+                    ReportRecordEntity(
+                        title = "${snapshot.title} (${snapshot.periodLabel})",
+                        reportType = snapshot.reportType,
+                        calendarSystem = snapshot.calendarSystem,
+                        periodLabel = snapshot.periodLabel,
+                        startMillis = snapshot.startMillis,
+                        endMillis = snapshot.endMillis,
+                        filePath = outFile.absolutePath,
+                        rowCount = exportRes.totalRowsWritten
+                    )
+                )
+                _excelPreviewSnapshot.value = null
+                _statusBanner.value = "Excel exported: ${exportRes.sheetCount} sheets (${exportRes.totalRowsWritten} rows)"
+                onGenerated(outFile)
+            } catch (e: Exception) {
+                _statusBanner.value = "Excel export failed: ${e.message ?: "unknown error"}"
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
 
     fun generateExcelReport(
         reportType: String,
@@ -618,6 +769,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         calendarSystem: String,
         customStartMillis: Long? = null,
         customEndMillis: Long? = null,
+        bankFilterAccountId: Long? = null,
+        typeFilter: ExportTypeFilter = ExportTypeFilter.ALL,
         onGenerated: (File) -> Unit
     ) {
         viewModelScope.launch {
@@ -625,54 +778,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val allTx = repository.getAllTransactionsOnce()
                 val allAccounts = repository.getAllAccountsOnce()
-                val range = AnalyticsEngine.resolveRange(period, calendarSystem, customStartMillis = customStartMillis, customEndMillis = customEndMillis)
-                val scopedTx = allTx.filter {
-                    it.timestampEpochMillis in range.startMillis..range.endMillis
-                }
-                val allTenants = repository.getAllTenantsOnce()
-                val allRentals = repository.getAllRentalPaymentsOnce()
                 val prefs = repository.getPreferencesOnce()
                 val authoritativeCbeBalance = FinanceRepository.resolveAuthoritativeCbeBalance(prefs, allTx)
-
-                val reportsDir = File(app.filesDir, "reports").apply { mkdirs() }
-                val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                val fileName = "BirrFlow_Report_${reportType}_${stamp}.xlsx"
-                val outFile = File(reportsDir, fileName)
-
-                val exportRes = withContext(Dispatchers.IO) {
-                    FileOutputStream(outFile).use { fos ->
-                        XlsxWorkbookWriter.writeReport(
-                            outputStream = fos,
-                            reportType = reportType,
-                            calendarSystem = calendarSystem,
-                            periodLabel = range.label,
-                            openingTrackedBalance = prefs.openingTrackedBalance,
-                            transactions = scopedTx,
-                            tenants = allTenants,
-                            rentalPayments = allRentals,
-                            latestCbeBalance = authoritativeCbeBalance,
-                            accounts = allAccounts
-                        )
-                    }
-                }
-
-                repository.saveReportRecord(
-                    ReportRecordEntity(
-                        title = "${reportType.replace('_', ' ')} (${range.label})",
-                        reportType = reportType,
-                        calendarSystem = calendarSystem,
-                        periodLabel = range.label,
-                        startMillis = range.startMillis,
-                        endMillis = range.endMillis,
-                        filePath = outFile.absolutePath,
-                        rowCount = exportRes.totalRowsWritten
-                    )
+                val snapshot = ExcelReportBuilder.buildSnapshot(
+                    allTransactions = allTx,
+                    accounts = allAccounts,
+                    reportType = reportType,
+                    period = period,
+                    customStartMillis = customStartMillis,
+                    customEndMillis = customEndMillis,
+                    calendarSystem = calendarSystem,
+                    currencyCode = prefs.currencyCode,
+                    bankFilterAccountId = bankFilterAccountId,
+                    typeFilter = typeFilter,
+                    latestCbeBalance = authoritativeCbeBalance
                 )
-                _statusBanner.value = "Excel generated: ${exportRes.sheetCount} sheets (${exportRes.totalRowsWritten} rows)"
-                onGenerated(outFile)
+                exportConfirmedPreview(snapshot, onGenerated)
             } catch (e: Exception) {
                 _statusBanner.value = "Excel export failed: ${e.message ?: "unknown error"}"
-            } finally {
                 _isBusy.value = false
             }
         }

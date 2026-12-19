@@ -237,24 +237,33 @@ data class TransactionEntity(
     val reasonSkippedAt: Long = 0L
 ) {
     val displayCounterpartyName: String
-        get() = counterpartyName.trim().ifEmpty {
-            val instLabel = bankName.trim().ifEmpty { "Bank" }
-            when {
-                type == TransactionType.EXPENSE && transactionSubtype == TransactionSubtype.DEBIT ->
-                    "$instLabel Debit Transaction"
-                type == TransactionType.EXPENSE -> "$instLabel Outgoing Transfer"
-                else -> "$instLabel Incoming Transfer"
+        get() {
+            val clean = counterpartyName.trim()
+            if (clean.isNotEmpty() && !com.example.domain.InternalTransferEngine.isUnidentifiedInstitutionName(clean)) {
+                return clean
             }
+            if (type == TransactionType.EXPENSE && transactionSubtype == TransactionSubtype.DEBIT) {
+                val instLabel = bankName.trim().ifEmpty { "Bank" }
+                return "$instLabel Debit Transaction"
+            }
+            return com.example.domain.InternalTransferEngine.resolveCounterpartyLabel(this)
         }
 
     val hasSavedReason: Boolean
         get() = status == TransactionStatus.CONFIRMED &&
             (categoryId != null || reasonText.isNotBlank() || isInternalTransfer)
 
+    val isSkippedReason: Boolean
+        get() = status == TransactionStatus.PENDING_REASON &&
+            !isInternalTransfer &&
+            !hasSavedReason &&
+            reasonSkippedAt > 0L
+
     val needsReason: Boolean
         get() = status == TransactionStatus.PENDING_REASON &&
             !isInternalTransfer &&
-            !hasSavedReason
+            !hasSavedReason &&
+            reasonSkippedAt == 0L
 }
 
 // 1b. Multi-Bank & Digital Wallet Accounts

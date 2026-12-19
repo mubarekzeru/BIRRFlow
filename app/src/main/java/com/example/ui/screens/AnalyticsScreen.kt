@@ -43,6 +43,7 @@ import com.example.data.db.UserPreferenceEntity
 import com.example.domain.AnalyticsEngine
 import com.example.domain.AnalyticsFilter
 import com.example.domain.AnalyticsPeriod
+import com.example.domain.InternalTransferEngine
 import com.example.domain.PortfolioSummary
 import com.example.ui.components.BalanceHistoryInteractiveChart
 import com.example.ui.components.CategoryDonutChart
@@ -50,6 +51,7 @@ import com.example.ui.components.ChartDrillDownDialog
 import com.example.ui.components.DailySpendingBarChart
 import com.example.ui.components.HorizontalBreakdownBars
 import com.example.ui.components.IncomeExpenseBarChart
+import com.example.ui.components.InstitutionLogo
 import com.example.ui.components.KpiTile
 import com.example.ui.components.SavingsTrendLineChart
 import com.example.ui.components.SectionCard
@@ -114,8 +116,8 @@ fun AnalyticsScreen(
         )
     }
 
-    val result = remember(transactions, filter, preferences.calendarSystem) {
-        AnalyticsEngine.analyze(transactions, filter, preferences.calendarSystem)
+    val result = remember(transactions, filter, preferences.calendarSystem, accounts) {
+        AnalyticsEngine.analyze(transactions, filter, preferences.calendarSystem, accounts = accounts)
     }
 
     val comparison = remember(transactions, selectedPeriod, comparePeriod, compareEnabled, preferences.calendarSystem) {
@@ -200,6 +202,13 @@ fun AnalyticsScreen(
                                 FilterChip(
                                     selected = selectedAccountId == acct.id,
                                     onClick = { selectedAccountId = if (selectedAccountId == acct.id) null else acct.id },
+                                    leadingIcon = {
+                                        InstitutionLogo(
+                                            institutionId = acct.institutionId,
+                                            fallbackName = acct.institutionName,
+                                            size = 18.dp
+                                        )
+                                    },
                                     label = { Text(acct.institutionName.take(18)) }
                                 )
                             }
@@ -416,17 +425,35 @@ fun AnalyticsScreen(
             }
         }
 
+        if (result.transferRouteBreakdown.isNotEmpty()) {
+            item {
+                SectionCard(
+                    title = "Transfer Routes",
+                    subtitle = "Automatic institution labels across internal transfers • Unidentified parties shown as Other Bank"
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        result.transferRouteBreakdown.forEach { route ->
+                            InsightLine(
+                                route.name,
+                                "${route.count}× • ${formatCurrency(route.amount, activeCurrency)}"
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // Key Highlights Card
         item {
             SectionCard(title = "Period Insights") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     InsightLine(
                         "Highest Expense",
-                        result.highestExpense?.let { "${formatCurrency(it.amount, it.currency)} (${it.displayCounterpartyName})" } ?: "—"
+                        result.highestExpense?.let { "${formatCurrency(it.amount, it.currency)} (${InternalTransferEngine.resolveCounterpartyLabel(it)})" } ?: "—"
                     )
                     InsightLine(
                         "Highest Income",
-                        result.highestIncome?.let { "${formatCurrency(it.amount, it.currency)} (${it.displayCounterpartyName})" } ?: "—"
+                        result.highestIncome?.let { "${formatCurrency(it.amount, it.currency)} (${InternalTransferEngine.resolveCounterpartyLabel(it)})" } ?: "—"
                     )
                     InsightLine(
                         "Most Used Expense Category",

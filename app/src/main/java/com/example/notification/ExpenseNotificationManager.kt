@@ -437,6 +437,17 @@ class ExpenseNotificationManager(private val context: Context) {
         NotificationManagerCompat.from(context).cancel(notificationIdFor(transactionId))
     }
 
+    fun cancelAllTransactionNotifications() {
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        val compat = NotificationManagerCompat.from(context)
+        compat.cancel(PENDING_QUEUE_SUMMARY_ID)
+        manager?.activeNotifications?.forEach { sbn ->
+            if (sbn.id != RENT_NOTIFICATION_ID) {
+                compat.cancel(sbn.id)
+            }
+        }
+    }
+
     companion object {
         const val CHANNEL_EXPENSE_REASON = "cbe_expense_reasons"
         const val CHANNEL_RENT_ALERTS = "cbe_rent_alerts"

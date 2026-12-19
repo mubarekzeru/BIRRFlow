@@ -14,7 +14,12 @@ import com.example.data.db.TransactionType
 import com.example.domain.AnalyticsEngine
 import com.example.domain.AnalyticsFilter
 import com.example.domain.AnalyticsPeriod
+import com.example.domain.InternalTransferEngine
+import com.example.domain.InternalTransferRecord
+import com.example.domain.StatementDirectionInfo
 import java.io.OutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -24,13 +29,20 @@ import kotlin.math.min
 /**
  * Lightweight, 100% Android-compatible offline OOXML (.xlsx) workbook generator.
  *
- * Produces standards-compliant Excel workbooks with:
- * - Up to 8 professionally structured worksheets
+ * Produces standards-compliant Excel workbooks matching the exact in-app Excel Export Preview:
+ * 1. Financial Summary
+ * 2. All Transactions
+ * 3. Income
+ * 4. Expenses
+ * 5. Internal Transfers
+ * 6. Account Balances
+ *
+ * Features:
  * - Dark navy & electric-blue headers, subtle zebra rows, bold total rows
  * - ETB currency formatting (#,##0.00" ETB")
  * - Frozen top header rows and AutoFilter ranges
  * - Automatic column widths
- * - Live Excel formulas (SUM, AVERAGE, COUNTIF, subtraction)
+ * - Live Excel formulas (SUM, subtraction)
  * - Conditional formatting rules (positive/negative highlights)
  * - Embedded native Excel OOXML bar/column charts
  * - Full UTF-8 Amharic (Ge'ez) & English support
@@ -61,8 +73,8 @@ object XlsxWorkbookWriter {
         val chartIndex: Int,
         val title: String,
         val sheetName: String,
-        val categoryRange: String, // e.g. A2:A7
-        val valueRanges: List<Pair<String, String>>, // Pair(seriesNameCellOrLiteral, range e.g. B2:B7)
+        val categoryRange: String, // e.g. A2:A4
+        val valueRanges: List<Pair<String, String>>, // Pair(seriesName, range)
         val anchorCol: Int,
         val anchorRow: Int
     )
@@ -88,6 +100,73 @@ object XlsxWorkbookWriter {
         val totalRowsWritten: Int
     )
 
+    /**
+     * Writes an Excel workbook directly from an immutable [ExcelReportSnapshot], guaranteeing
+     * 100% parity with what the user reviewed in the in-app Excel Export Preview.
+     */
+    fun writeSnapshot(
+        outputStream: OutputStream,
+        snapshot: ExcelReportSnapshot,
+        tenants: List<TenantEntity> = emptyList(),
+        rentalPayments: List<RentalPaymentEntity> = emptyList()
+    ): ExportResult {
+        val useEth = snapshot.calendarSystem == CalendarSystem.ETHIOPIAN
+        val txList = snapshot.filteredTransactions
+        val dirMap = snapshot.directionByTxId
+        val sheets = mutableListOf<SheetSpec>()
+
+        fun addCompleteSixSheets() {
+            sheets += buildFinancialSummarySheet(snapshot, chartIdx = 1)
+            sheets += buildAllTransactionsSheet(txList, dirMap, snapshot.accounts, useEth)
+            sheets += buildIncomeSheet(txList, dirMap, snapshot.accounts, useEth)
+            sheets += buildExpensesSheet(txList, dirMap, snapshot.accounts, useEth)
+            sheets += buildInternalTransfersSheet(snapshot.internalTransfers, useEth)
+            sheets += buildAccountBalancesSheet(snapshot.accountBreakdowns)
+        }
+
+        when (snapshot.reportType) {
+            ReportType.INCOME_ONLY -> {
+                val analytics = AnalyticsEngine.analyze(
+                    allTransactions = txList,
+                    filter = AnalyticsFilter(period = AnalyticsPeriod.ALL_TIME),
+                    calendarSystem = snapshot.calendarSystem
+                )
+                sheets += buildIncomeSheet(txList, dirMap, snapshot.accounts, useEth)
+                sheets += buildIncomeAnalyticsSheet(txList, analytics)
+            }
+            ReportType.EXPENSES_ONLY -> {
+                val analytics = AnalyticsEngine.analyze(
+                    allTransactions = txList,
+                    filter = AnalyticsFilter(period = AnalyticsPeriod.ALL_TIME),
+                    calendarSystem = snapshot.calendarSystem
+                )
+                sheets += buildExpensesSheet(txList, dirMap, snapshot.accounts, useEth)
+                sheets += buildExpenseAnalyticsSheet(txList, analytics, chartIdx = 1)
+            }
+            ReportType.RENTAL_ONLY -> {
+                sheets += buildRentalManagementSheet(tenants, rentalPayments, useEth)
+            }
+            ReportType.ANALYTICS_ONLY -> {
+                val analytics = AnalyticsEngine.analyze(
+                    allTransactions = txList,
+                    filter = AnalyticsFilter(period = AnalyticsPeriod.ALL_TIME),
+                    calendarSystem = snapshot.calendarSystem
+                )
+                sheets += buildFinancialSummarySheet(snapshot, chartIdx = 1)
+                sheets += buildExpenseAnalyticsSheet(txList, analytics, chartIdx = 2)
+                sheets += buildIncomeAnalyticsSheet(txList, analytics)
+                sheets += buildAnnualSummarySheet(txList, useEth, chartIdx = 3)
+            }
+            else -> addCompleteSixSheets()
+        }
+
+        writeXlsxArchive(outputStream, sheets)
+        return ExportResult(
+            sheetCount = sheets.size,
+            totalRowsWritten = sheets.sumOf { it.rows.size }
+        )
+    }
+
     fun writeReport(
         outputStream: OutputStream,
         reportType: String,
@@ -100,248 +179,103 @@ object XlsxWorkbookWriter {
         latestCbeBalance: Double? = null,
         accounts: List<AccountEntity> = emptyList()
     ): ExportResult {
-        val validTx = transactions
-            .filter { it.status != TransactionStatus.FAILED }
-            .sortedByDescending { it.timestampEpochMillis }
-
-        val analytics = AnalyticsEngine.analyze(
-            allTransactions = validTx,
-            filter = AnalyticsFilter(period = AnalyticsPeriod.ALL_TIME),
-            calendarSystem = calendarSystem
+        val snapshot = ExcelReportBuilder.buildSnapshotForRange(
+            allTransactions = transactions,
+            accounts = accounts,
+            reportType = reportType,
+            periodLabel = periodLabel,
+            startMillis = Long.MIN_VALUE / 2,
+            endMillis = Long.MAX_VALUE / 2,
+            calendarSystem = calendarSystem,
+            latestCbeBalance = latestCbeBalance
         )
-
-        val useEth = calendarSystem == CalendarSystem.ETHIOPIAN
-        val sheets = mutableListOf<SheetSpec>()
-
-        fun addCompleteSheets() {
-            sheets += buildTransactionsSheet(validTx, useEth)
-            sheets += buildIncomeSheet(validTx, useEth)
-            sheets += buildExpensesSheet(validTx, useEth)
-            sheets += buildFinancialSummarySheet(validTx, periodLabel, latestCbeBalance, accounts, chartIdx = 1)
-            sheets += buildExpenseAnalyticsSheet(validTx, analytics, chartIdx = 2)
-            sheets += buildIncomeAnalyticsSheet(validTx, analytics)
-            sheets += buildRentalManagementSheet(tenants, rentalPayments, useEth)
-            sheets += buildAnnualSummarySheet(validTx, useEth, chartIdx = 3)
-        }
-
-        when (reportType) {
-            ReportType.INCOME_ONLY -> {
-                sheets += buildIncomeSheet(validTx, useEth)
-                sheets += buildIncomeAnalyticsSheet(validTx, analytics)
-            }
-            ReportType.EXPENSES_ONLY -> {
-                sheets += buildExpensesSheet(validTx, useEth)
-                sheets += buildExpenseAnalyticsSheet(validTx, analytics, chartIdx = 1)
-            }
-            ReportType.RENTAL_ONLY -> {
-                sheets += buildRentalManagementSheet(tenants, rentalPayments, useEth)
-            }
-            ReportType.ANALYTICS_ONLY -> {
-                sheets += buildFinancialSummarySheet(validTx, periodLabel, latestCbeBalance, accounts, chartIdx = 1)
-                sheets += buildExpenseAnalyticsSheet(validTx, analytics, chartIdx = 2)
-                sheets += buildIncomeAnalyticsSheet(validTx, analytics)
-                sheets += buildAnnualSummarySheet(validTx, useEth, chartIdx = 3)
-            }
-            else -> addCompleteSheets()
-        }
-
-        writeXlsxArchive(outputStream, sheets)
-        return ExportResult(
-            sheetCount = sheets.size,
-            totalRowsWritten = sheets.sumOf { it.rows.size }
+        return writeSnapshot(
+            outputStream = outputStream,
+            snapshot = snapshot,
+            tenants = tenants,
+            rentalPayments = rentalPayments
         )
     }
 
-    // ---- Sheet 1: Transactions ----
-    private fun buildTransactionsSheet(txList: List<TransactionEntity>, useEth: Boolean): SheetSpec {
-        val rows = mutableListOf<List<CellVal>>()
-        rows += headerRow(
-            "Date", "Time", "Transaction Reference", "Transaction Type",
-            "Sender / Recipient", "Amount", "Category", "Subcategory",
-            "Reason", "Source", "Confirmation Status"
-        )
-        txList.forEachIndexed { idx, tx ->
-            val z = idx % 2 == 1
-            val txtS = if (z) STYLE_ZEBRA_TEXT else STYLE_DEFAULT
-            val dtS = if (z) STYLE_ZEBRA_DATE else STYLE_DATE
-            val curS = if (z) STYLE_ZEBRA_CURRENCY else STYLE_CURRENCY
-            rows += listOf(
-                CellVal.Text(formatDate(tx, useEth), dtS),
-                CellVal.Text(tx.timeString.ifBlank { "--:--" }, dtS),
-                CellVal.Text(tx.referenceNumber.ifBlank { "-" }, txtS),
-                CellVal.Text(tx.type, txtS),
-                CellVal.Text(tx.displayCounterpartyName, txtS),
-                CellVal.Number(tx.amount, curS),
-                CellVal.Text(
-                    if (tx.type == TransactionType.EXPENSE) {
-                        DefaultFinanceCatalog.normalizeExpenseCategoryName(tx.categoryNameSnapshot).ifBlank { "Uncategorized" }
-                    } else {
-                        tx.categoryNameSnapshot.ifBlank { "General Income" }
-                    },
-                    txtS
-                ),
-                CellVal.Text(tx.subcategoryNameSnapshot.ifBlank { "-" }, txtS),
-                CellVal.Text(tx.reasonText.ifBlank { "-" }, txtS),
-                CellVal.Text(tx.source, txtS),
-                CellVal.Text(tx.status, txtS)
-            )
-        }
-        val lastDataRow = rows.size
-        val sumVal = txList.sumOf { it.amount }
-        rows += listOf(
-            CellVal.Text("TOTAL (${txList.size} records)", STYLE_TOTAL_LABEL),
-            CellVal.Text("", STYLE_TOTAL_LABEL),
-            CellVal.Text("", STYLE_TOTAL_LABEL),
-            CellVal.Text("", STYLE_TOTAL_LABEL),
-            CellVal.Text("", STYLE_TOTAL_LABEL),
-            if (lastDataRow >= 2) CellVal.Formula("SUM(F2:F$lastDataRow)", sumVal, STYLE_TOTAL_CURRENCY)
-            else CellVal.Number(0.0, STYLE_TOTAL_CURRENCY),
-            CellVal.Text("", STYLE_TOTAL_LABEL),
-            CellVal.Text("", STYLE_TOTAL_LABEL),
-            CellVal.Text("", STYLE_TOTAL_LABEL),
-            CellVal.Text("", STYLE_TOTAL_LABEL),
-            CellVal.Text("", STYLE_TOTAL_LABEL)
-        )
-        return SheetSpec(
-            name = "Transactions",
-            rows = rows,
-            freezeHeaderRow = true,
-            autoFilterColCount = 11
-        )
-    }
-
-    // ---- Sheet 2: Income ----
-    private fun buildIncomeSheet(txList: List<TransactionEntity>, useEth: Boolean): SheetSpec {
-        val incomes = txList.filter { it.type == TransactionType.INCOME }
-        val rows = mutableListOf<List<CellVal>>()
-        rows += headerRow("Date", "Income Source", "Sender", "Amount", "Transaction Reference", "Notes")
-        incomes.forEachIndexed { idx, tx ->
-            val z = idx % 2 == 1
-            val txtS = if (z) STYLE_ZEBRA_TEXT else STYLE_DEFAULT
-            val dtS = if (z) STYLE_ZEBRA_DATE else STYLE_DATE
-            val curS = if (z) STYLE_ZEBRA_CURRENCY else STYLE_CURRENCY
-            rows += listOf(
-                CellVal.Text(formatDate(tx, useEth), dtS),
-                CellVal.Text(tx.categoryNameSnapshot.ifBlank { "General Income" }, txtS),
-                CellVal.Text(tx.displayCounterpartyName, txtS),
-                CellVal.Number(tx.amount, curS),
-                CellVal.Text(tx.referenceNumber.ifBlank { "-" }, txtS),
-                CellVal.Text(tx.notes.ifBlank { tx.reasonText.ifBlank { "-" } }, txtS)
-            )
-        }
-        val lastDataRow = rows.size
-        val total = incomes.sumOf { it.amount }
-        rows += listOf(
-            CellVal.Text("TOTAL INCOME", STYLE_TOTAL_LABEL),
-            CellVal.Text("", STYLE_TOTAL_LABEL),
-            CellVal.Text("${incomes.size} entries", STYLE_TOTAL_LABEL),
-            if (lastDataRow >= 2) CellVal.Formula("SUM(D2:D$lastDataRow)", total, STYLE_TOTAL_CURRENCY)
-            else CellVal.Number(0.0, STYLE_TOTAL_CURRENCY),
-            CellVal.Text("", STYLE_TOTAL_LABEL),
-            CellVal.Text("", STYLE_TOTAL_LABEL)
-        )
-        return SheetSpec(name = "Income", rows = rows, freezeHeaderRow = true, autoFilterColCount = 6)
-    }
-
-    // ---- Sheet 3: Expenses ----
-    private fun buildExpensesSheet(txList: List<TransactionEntity>, useEth: Boolean): SheetSpec {
-        val expenses = txList.filter { it.type == TransactionType.EXPENSE }
-        val rows = mutableListOf<List<CellVal>>()
-        rows += headerRow(
-            "Date", "Recipient", "Amount", "Expense Category",
-            "Subcategory", "Reason", "Transaction Reference"
-        )
-        expenses.forEachIndexed { idx, tx ->
-            val z = idx % 2 == 1
-            val txtS = if (z) STYLE_ZEBRA_TEXT else STYLE_DEFAULT
-            val dtS = if (z) STYLE_ZEBRA_DATE else STYLE_DATE
-            val curS = if (z) STYLE_ZEBRA_CURRENCY else STYLE_CURRENCY
-            rows += listOf(
-                CellVal.Text(formatDate(tx, useEth), dtS),
-                CellVal.Text(tx.displayCounterpartyName, txtS),
-                CellVal.Number(tx.amount, curS),
-                CellVal.Text(
-                    DefaultFinanceCatalog.normalizeExpenseCategoryName(tx.categoryNameSnapshot).ifBlank { "Pending Reason" },
-                    txtS
-                ),
-                CellVal.Text(tx.subcategoryNameSnapshot.ifBlank { "-" }, txtS),
-                CellVal.Text(tx.reasonText.ifBlank { "-" }, txtS),
-                CellVal.Text(tx.referenceNumber.ifBlank { "-" }, txtS)
-            )
-        }
-        val lastDataRow = rows.size
-        val total = expenses.sumOf { it.amount }
-        rows += listOf(
-            CellVal.Text("TOTAL EXPENSES", STYLE_TOTAL_LABEL),
-            CellVal.Text("${expenses.size} entries", STYLE_TOTAL_LABEL),
-            if (lastDataRow >= 2) CellVal.Formula("SUM(C2:C$lastDataRow)", total, STYLE_TOTAL_CURRENCY)
-            else CellVal.Number(0.0, STYLE_TOTAL_CURRENCY),
-            CellVal.Text("", STYLE_TOTAL_LABEL),
-            CellVal.Text("", STYLE_TOTAL_LABEL),
-            CellVal.Text("", STYLE_TOTAL_LABEL),
-            CellVal.Text("", STYLE_TOTAL_LABEL)
-        )
-        return SheetSpec(name = "Expenses", rows = rows, freezeHeaderRow = true, autoFilterColCount = 7)
-    }
-
-    // ---- Sheet 4: Financial Summary ----
+    // ---- Sheet 1: Financial Summary ----
     private fun buildFinancialSummarySheet(
-        txList: List<TransactionEntity>,
-        periodLabel: String,
-        latestCbeBalance: Double?,
-        accounts: List<AccountEntity>,
+        snapshot: ExcelReportSnapshot,
         chartIdx: Int
     ): SheetSpec {
-        val externalTx = txList.filter { !it.isInternalTransfer }
-        val incomes = externalTx.filter { it.type == TransactionType.INCOME }
-        val expenses = externalTx.filter { it.type == TransactionType.EXPENSE }
-        val totalIncome = incomes.sumOf { it.amount }
-        val totalExpenses = expenses.sumOf { it.amount }
-        val netCashFlow = totalIncome - totalExpenses
-        val avgAmount = if (externalTx.isNotEmpty()) externalTx.sumOf { it.amount } / externalTx.size else 0.0
-        val authoritativeCbeBal = latestCbeBalance ?: txList
-            .filter {
-                it.status != TransactionStatus.FAILED &&
-                    TransactionSource.isSmsSource(it.source) &&
-                    it.institutionId == "cbe" &&
-                    it.accountBalanceAfter != null
-            }
-            .maxWithOrNull(compareBy<TransactionEntity> { it.timestampEpochMillis }.thenBy { it.id })
-            ?.accountBalanceAfter
-
         val rows = mutableListOf(
-            headerRow("BirrFlow Financial Metric ($periodLabel)", "Amount / Value", "Notes"),
-            listOf(CellVal.Text("Total Income"), CellVal.Number(totalIncome, STYLE_CURRENCY), CellVal.Text("All external income (excludes internal own-account transfers)")),
-            listOf(CellVal.Text("Total Expenses", STYLE_ZEBRA_TEXT), CellVal.Number(totalExpenses, STYLE_ZEBRA_CURRENCY), CellVal.Text("All external expenses (excludes internal own-account transfers)", STYLE_ZEBRA_TEXT)),
-            listOf(CellVal.Text("Net Cash Flow", STYLE_TOTAL_LABEL), CellVal.Formula("B2-B3", netCashFlow, STYLE_TOTAL_CURRENCY), CellVal.Text("Total Income minus Total Expenses (cash flow only)", STYLE_TOTAL_LABEL)),
+            headerRow("BirrFlow Financial Metric (${snapshot.periodLabel})", "Amount / Value", "Notes"),
+            listOf(
+                CellVal.Text("Total Income"),
+                CellVal.Number(snapshot.totalIncome, STYLE_CURRENCY),
+                CellVal.Text("External income (excludes internal own-account transfers)")
+            ),
+            listOf(
+                CellVal.Text("Total Expenses", STYLE_ZEBRA_TEXT),
+                CellVal.Number(snapshot.totalExpenses, STYLE_ZEBRA_CURRENCY),
+                CellVal.Text("External expenses (excludes internal own-account transfers)", STYLE_ZEBRA_TEXT)
+            ),
+            listOf(
+                CellVal.Text("Net Cash Flow", STYLE_TOTAL_LABEL),
+                CellVal.Formula("B2-B3", snapshot.netCashFlow, STYLE_TOTAL_CURRENCY),
+                CellVal.Text("Total Income minus Total Expenses (cash flow only)", STYLE_TOTAL_LABEL)
+            ),
             listOf(
                 CellVal.Text(
-                    if (accounts.isEmpty()) "Current CBE Account Balance" else "Current Primary / CBE Account Balance",
+                    if (snapshot.accounts.isEmpty()) "Current CBE Account Balance" else "Current Primary / CBE Account Balance",
                     STYLE_TOTAL_LABEL
                 ),
-                if (authoritativeCbeBal != null) CellVal.Number(authoritativeCbeBal, STYLE_TOTAL_CURRENCY) else CellVal.Text("Not available", STYLE_TOTAL_LABEL),
+                if (snapshot.latestCbeBalance != null) {
+                    CellVal.Number(snapshot.latestCbeBalance, STYLE_TOTAL_CURRENCY)
+                } else {
+                    CellVal.Text("Not available", STYLE_TOTAL_LABEL)
+                },
                 CellVal.Text("Authoritative balance reported by newest bank SMS", STYLE_TOTAL_LABEL)
             ),
-            listOf(CellVal.Text("Incoming Transaction Count"), CellVal.Number(incomes.size.toDouble(), STYLE_INTEGER), CellVal.Text("Completed external credit transactions")),
-            listOf(CellVal.Text("Outgoing Transaction Count", STYLE_ZEBRA_TEXT), CellVal.Number(expenses.size.toDouble(), STYLE_INTEGER), CellVal.Text("Completed external debit transactions", STYLE_ZEBRA_TEXT)),
-            listOf(CellVal.Text("Average Transaction Amount"), CellVal.Number(avgAmount, STYLE_CURRENCY), CellVal.Text("Mean amount across external transactions"))
+            listOf(
+                CellVal.Text("Report Title"),
+                CellVal.Text(snapshot.title),
+                CellVal.Text("Scope: ${snapshot.bankFilterLabel} • Filter: ${snapshot.typeFilter.label}")
+            ),
+            listOf(
+                CellVal.Text("Total Transactions", STYLE_ZEBRA_TEXT),
+                CellVal.Number(snapshot.filteredTransactions.size.toDouble(), STYLE_INTEGER),
+                CellVal.Text("${snapshot.incomeCount} income • ${snapshot.expenseCount} expenses • ${snapshot.internalTransfers.size} transfer(s)", STYLE_ZEBRA_TEXT)
+            ),
+            listOf(
+                CellVal.Text("Incoming Transaction Count"),
+                CellVal.Number(snapshot.incomeCount.toDouble(), STYLE_INTEGER),
+                CellVal.Text("Completed external credit transactions")
+            ),
+            listOf(
+                CellVal.Text("Outgoing Transaction Count", STYLE_ZEBRA_TEXT),
+                CellVal.Number(snapshot.expenseCount.toDouble(), STYLE_INTEGER),
+                CellVal.Text("Completed external debit transactions", STYLE_ZEBRA_TEXT)
+            ),
+            listOf(
+                CellVal.Text("Internal Transfers Count"),
+                CellVal.Number(snapshot.internalTransfers.size.toDouble(), STYLE_INTEGER),
+                CellVal.Text("Own-account transfers excluded from Income/Expenses")
+            )
         )
 
-        if (accounts.isNotEmpty()) {
+        if (snapshot.accountBreakdowns.isNotEmpty()) {
             rows += listOf(CellVal.Text("", STYLE_DEFAULT), CellVal.Text("", STYLE_DEFAULT), CellVal.Text("", STYLE_DEFAULT))
             rows += listOf(
                 CellVal.Text("Accounts & Digital Wallets Snapshot", STYLE_SECTION_TITLE),
                 CellVal.Text("Balance", STYLE_SECTION_TITLE),
-                CellVal.Text("Source & Status", STYLE_SECTION_TITLE)
+                CellVal.Text("Source & Activity", STYLE_SECTION_TITLE)
             )
-            accounts.forEachIndexed { idx, acct ->
+            snapshot.accountBreakdowns.forEachIndexed { idx, acct ->
                 val z = idx % 2 == 1
                 val txtS = if (z) STYLE_ZEBRA_TEXT else STYLE_DEFAULT
                 val curS = if (z) STYLE_ZEBRA_CURRENCY else STYLE_CURRENCY
                 rows += listOf(
-                    CellVal.Text("${acct.institutionName} — ${acct.displayName} (${acct.currency})", txtS),
+                    CellVal.Text("${acct.institutionName} — ${acct.accountName} (${acct.currency})", txtS),
                     if (acct.currentBalance != null) CellVal.Number(acct.currentBalance, curS) else CellVal.Text("Not synced", txtS),
-                    CellVal.Text("${acct.balanceSource} • ${if (acct.includeInTotal) "Included in Total" else "Excluded"}", txtS)
+                    CellVal.Text(
+                        "${acct.balanceSource} • ${acct.transactionCount} tx • ${if (acct.includeInTotal) "Included in Total" else "Excluded"}",
+                        txtS
+                    )
                 )
             }
         }
@@ -365,6 +299,282 @@ object XlsxWorkbookWriter {
                 anchorRow = 1
             )
         )
+    }
+
+    // ---- Sheet 2: All Transactions ----
+    private fun buildAllTransactionsSheet(
+        txList: List<TransactionEntity>,
+        dirMap: Map<Long, StatementDirectionInfo>,
+        accounts: List<AccountEntity>,
+        useEth: Boolean
+    ): SheetSpec {
+        val txById = txList.associateBy { it.id }
+        val rows = mutableListOf<List<CellVal>>()
+        rows += headerRow(
+            "Date", "Description", "Transaction Type",
+            "Sending Bank / Wallet", "Receiving Bank / Wallet",
+            "Amount", "Reason / Category", "Transaction Reference", "Status"
+        )
+        txList.forEachIndexed { idx, tx ->
+            val dir = dirMap[tx.id] ?: InternalTransferEngine.resolveDirection(tx, accounts, txById)
+            val z = idx % 2 == 1
+            val txtS = if (z) STYLE_ZEBRA_TEXT else STYLE_DEFAULT
+            val dtS = if (z) STYLE_ZEBRA_DATE else STYLE_DATE
+            val curS = if (z) STYLE_ZEBRA_CURRENCY else STYLE_CURRENCY
+            rows += listOf(
+                CellVal.Text(formatDateWithTime(tx, useEth), dtS),
+                CellVal.Text(dir.description, txtS),
+                CellVal.Text(dir.transactionTypeLabel, txtS),
+                CellVal.Text(dir.sendingInstitution, txtS),
+                CellVal.Text(dir.receivingInstitution, txtS),
+                CellVal.Number(tx.amount, curS),
+                CellVal.Text(dir.reasonOrCategory, txtS),
+                CellVal.Text(dir.reference, txtS),
+                CellVal.Text(
+                    when {
+                        tx.isInternalTransfer -> "INTERNAL_TRANSFER"
+                        tx.isSkippedReason -> "SKIPPED_REASON"
+                        else -> tx.status
+                    },
+                    txtS
+                )
+            )
+        }
+        val lastDataRow = rows.size
+        val sumVal = txList.sumOf { it.amount }
+        rows += listOf(
+            CellVal.Text("TOTAL (${txList.size} records)", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            if (lastDataRow >= 2) CellVal.Formula("SUM(F2:F$lastDataRow)", sumVal, STYLE_TOTAL_CURRENCY)
+            else CellVal.Number(0.0, STYLE_TOTAL_CURRENCY),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL)
+        )
+        return SheetSpec(
+            name = "All Transactions",
+            rows = rows,
+            freezeHeaderRow = true,
+            autoFilterColCount = 9
+        )
+    }
+
+    // ---- Sheet 3: Income ----
+    private fun buildIncomeSheet(
+        txList: List<TransactionEntity>,
+        dirMap: Map<Long, StatementDirectionInfo>,
+        accounts: List<AccountEntity>,
+        useEth: Boolean
+    ): SheetSpec {
+        val txById = txList.associateBy { it.id }
+        val incomes = txList.filter { !it.isInternalTransfer && it.type == TransactionType.INCOME }
+        val rows = mutableListOf<List<CellVal>>()
+        rows += headerRow(
+            "Date", "Description", "Sending Bank / Wallet", "Receiving Bank / Wallet",
+            "Amount", "Reason / Category", "Transaction Reference", "Notes"
+        )
+        incomes.forEachIndexed { idx, tx ->
+            val dir = dirMap[tx.id] ?: InternalTransferEngine.resolveDirection(tx, accounts, txById)
+            val z = idx % 2 == 1
+            val txtS = if (z) STYLE_ZEBRA_TEXT else STYLE_DEFAULT
+            val dtS = if (z) STYLE_ZEBRA_DATE else STYLE_DATE
+            val curS = if (z) STYLE_ZEBRA_CURRENCY else STYLE_CURRENCY
+            rows += listOf(
+                CellVal.Text(formatDateWithTime(tx, useEth), dtS),
+                CellVal.Text(dir.description, txtS),
+                CellVal.Text(dir.sendingInstitution, txtS),
+                CellVal.Text(dir.receivingInstitution, txtS),
+                CellVal.Number(tx.amount, curS),
+                CellVal.Text(dir.reasonOrCategory, txtS),
+                CellVal.Text(dir.reference, txtS),
+                CellVal.Text(tx.notes.ifBlank { "-" }, txtS)
+            )
+        }
+        val lastDataRow = rows.size
+        val total = incomes.sumOf { it.amount }
+        rows += listOf(
+            CellVal.Text("TOTAL INCOME", STYLE_TOTAL_LABEL),
+            CellVal.Text("${incomes.size} entries", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            if (lastDataRow >= 2) CellVal.Formula("SUM(E2:E$lastDataRow)", total, STYLE_TOTAL_CURRENCY)
+            else CellVal.Number(0.0, STYLE_TOTAL_CURRENCY),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL)
+        )
+        return SheetSpec(name = "Income", rows = rows, freezeHeaderRow = true, autoFilterColCount = 8)
+    }
+
+    // ---- Sheet 4: Expenses ----
+    private fun buildExpensesSheet(
+        txList: List<TransactionEntity>,
+        dirMap: Map<Long, StatementDirectionInfo>,
+        accounts: List<AccountEntity>,
+        useEth: Boolean
+    ): SheetSpec {
+        val txById = txList.associateBy { it.id }
+        val expenses = txList.filter { !it.isInternalTransfer && it.type == TransactionType.EXPENSE }
+        val rows = mutableListOf<List<CellVal>>()
+        rows += headerRow(
+            "Date", "Description", "Sending Bank / Wallet", "Receiving Bank / Wallet",
+            "Amount", "Category / Subcategory", "Reason", "Transaction Reference"
+        )
+        expenses.forEachIndexed { idx, tx ->
+            val dir = dirMap[tx.id] ?: InternalTransferEngine.resolveDirection(tx, accounts, txById)
+            val z = idx % 2 == 1
+            val txtS = if (z) STYLE_ZEBRA_TEXT else STYLE_DEFAULT
+            val dtS = if (z) STYLE_ZEBRA_DATE else STYLE_DATE
+            val curS = if (z) STYLE_ZEBRA_CURRENCY else STYLE_CURRENCY
+            val cat = DefaultFinanceCatalog.normalizeExpenseCategoryName(tx.categoryNameSnapshot)
+                .ifBlank { if (tx.isSkippedReason) "Skipped" else "Pending Reason" }
+            val catSub = if (tx.subcategoryNameSnapshot.isNotBlank()) "$cat / ${tx.subcategoryNameSnapshot}" else cat
+            rows += listOf(
+                CellVal.Text(formatDateWithTime(tx, useEth), dtS),
+                CellVal.Text(dir.description, txtS),
+                CellVal.Text(dir.sendingInstitution, txtS),
+                CellVal.Text(dir.receivingInstitution, txtS),
+                CellVal.Number(tx.amount, curS),
+                CellVal.Text(catSub, txtS),
+                CellVal.Text(tx.reasonText.ifBlank { "-" }, txtS),
+                CellVal.Text(dir.reference, txtS)
+            )
+        }
+        val lastDataRow = rows.size
+        val total = expenses.sumOf { it.amount }
+        rows += listOf(
+            CellVal.Text("TOTAL EXPENSES", STYLE_TOTAL_LABEL),
+            CellVal.Text("${expenses.size} entries", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            if (lastDataRow >= 2) CellVal.Formula("SUM(E2:E$lastDataRow)", total, STYLE_TOTAL_CURRENCY)
+            else CellVal.Number(0.0, STYLE_TOTAL_CURRENCY),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL)
+        )
+        return SheetSpec(name = "Expenses", rows = rows, freezeHeaderRow = true, autoFilterColCount = 8)
+    }
+
+    // ---- Sheet 5: Internal Transfers ----
+    private fun buildInternalTransfersSheet(
+        transfers: List<InternalTransferRecord>,
+        useEth: Boolean
+    ): SheetSpec {
+        val rows = mutableListOf<List<CellVal>>()
+        rows += headerRow(
+            "Date", "From Institution", "From Account",
+            "To Institution", "To Account", "Amount",
+            "Reference", "Status"
+        )
+        transfers.forEachIndexed { idx, t ->
+            val z = idx % 2 == 1
+            val txtS = if (z) STYLE_ZEBRA_TEXT else STYLE_DEFAULT
+            val dtS = if (z) STYLE_ZEBRA_DATE else STYLE_DATE
+            val curS = if (z) STYLE_ZEBRA_CURRENCY else STYLE_CURRENCY
+            val anchor = t.outgoingTx ?: t.incomingTx
+            val dateText = if (anchor != null) {
+                formatDateWithTime(anchor, useEth)
+            } else {
+                EthiopianCalendar.formatDateForSystem(t.timestampMillis, useEthiopian = useEth, preferAmharic = true)
+            }
+            rows += listOf(
+                CellVal.Text(dateText, dtS),
+                CellVal.Text(t.fromInstitution, txtS),
+                CellVal.Text(t.fromAccount, txtS),
+                CellVal.Text(t.toInstitution, txtS),
+                CellVal.Text(t.toAccount, txtS),
+                CellVal.Number(t.amount, curS),
+                CellVal.Text(t.referenceNumber, txtS),
+                CellVal.Text(t.status, txtS)
+            )
+        }
+        val lastDataRow = rows.size
+        val sumTransfers = transfers.sumOf { it.amount }
+        rows += listOf(
+            CellVal.Text("TOTAL TRANSFERS (${transfers.size})", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            if (lastDataRow >= 2) CellVal.Formula("SUM(F2:F$lastDataRow)", sumTransfers, STYLE_TOTAL_CURRENCY)
+            else CellVal.Number(0.0, STYLE_TOTAL_CURRENCY),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("Excluded from net cash flow", STYLE_TOTAL_LABEL)
+        )
+        return SheetSpec(
+            name = "Internal Transfers",
+            rows = rows,
+            freezeHeaderRow = true,
+            autoFilterColCount = 8
+        )
+    }
+
+    // ---- Sheet 6: Account Balances ----
+    private fun buildAccountBalancesSheet(
+        breakdowns: List<AccountReportBreakdown>
+    ): SheetSpec {
+        val dateFmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
+        val rows = mutableListOf<List<CellVal>>()
+        rows += headerRow(
+            "Institution", "Account Name", "Type", "Masked Account",
+            "Currency", "Balance", "External Income", "External Expenses",
+            "Transfers", "Source", "Last Synced", "Status", "Included in Total"
+        )
+        breakdowns.forEachIndexed { idx, b ->
+            val z = idx % 2 == 1
+            val txtS = if (z) STYLE_ZEBRA_TEXT else STYLE_DEFAULT
+            val curS = if (z) STYLE_ZEBRA_CURRENCY else STYLE_CURRENCY
+            rows += listOf(
+                CellVal.Text(b.institutionName, txtS),
+                CellVal.Text(b.accountName, txtS),
+                CellVal.Text(b.accountType, txtS),
+                CellVal.Text(b.maskedAccount, txtS),
+                CellVal.Text(b.currency, txtS),
+                if (b.currentBalance != null) CellVal.Number(b.currentBalance, curS) else CellVal.Text("Not available", txtS),
+                CellVal.Number(b.externalIncome, curS),
+                CellVal.Number(b.externalExpenses, curS),
+                CellVal.Number(b.transferCount.toDouble(), STYLE_INTEGER),
+                CellVal.Text(b.balanceSource, txtS),
+                CellVal.Text(if (b.lastSyncedAt > 0L) dateFmt.format(Date(b.lastSyncedAt)) else "-", txtS),
+                CellVal.Text(b.accountStatus, txtS),
+                CellVal.Text(if (b.includeInTotal) "Yes" else "No", txtS)
+            )
+        }
+        val lastDataRow = rows.size
+        val totalBal = breakdowns.filter { it.includeInTotal && it.currentBalance != null }.sumOf { it.currentBalance ?: 0.0 }
+        rows += listOf(
+            CellVal.Text("TRACKED ACCOUNTS (${breakdowns.size})", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Number(totalBal, STYLE_TOTAL_CURRENCY),
+            if (lastDataRow >= 2) CellVal.Formula("SUM(G2:G$lastDataRow)", breakdowns.sumOf { it.externalIncome }, STYLE_TOTAL_CURRENCY)
+            else CellVal.Number(0.0, STYLE_TOTAL_CURRENCY),
+            if (lastDataRow >= 2) CellVal.Formula("SUM(H2:H$lastDataRow)", breakdowns.sumOf { it.externalExpenses }, STYLE_TOTAL_CURRENCY)
+            else CellVal.Number(0.0, STYLE_TOTAL_CURRENCY),
+            if (lastDataRow >= 2) CellVal.Formula("SUM(I2:I$lastDataRow)", breakdowns.sumOf { it.transferCount }.toDouble(), STYLE_INTEGER)
+            else CellVal.Number(0.0, STYLE_INTEGER),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL)
+        )
+        return SheetSpec(
+            name = "Account Balances",
+            rows = rows,
+            freezeHeaderRow = true,
+            autoFilterColCount = 13
+        )
+    }
+
+    private fun formatDateWithTime(tx: TransactionEntity, useEth: Boolean): String {
+        val d = formatDate(tx, useEth)
+        return if (tx.timeString.isNotBlank()) "$d ${tx.timeString}" else d
     }
 
     // ---- Sheet 5: Expense Analytics ----

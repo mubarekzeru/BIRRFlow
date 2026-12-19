@@ -30,8 +30,10 @@ import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Checklist
+import androidx.compose.material.icons.rounded.ClearAll
 import androidx.compose.material.icons.rounded.DoneAll
-import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.ViewAgenda
@@ -43,6 +45,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -72,9 +75,10 @@ import com.example.data.db.ExpenseCategoryEntity
 import com.example.data.db.ExpenseSubcategoryEntity
 import com.example.data.db.IncomeCategoryEntity
 import com.example.data.db.TransactionEntity
-import com.example.data.db.TransactionStatus
 import com.example.data.db.TransactionType
 import com.example.data.db.UserPreferenceEntity
+import com.example.domain.InternalTransferEngine
+import com.example.domain.ReasonQueueStats
 import com.example.domain.TransactionReasonSuggestion
 import com.example.ui.components.BadgePill
 import com.example.ui.components.InstitutionLogo
@@ -103,6 +107,8 @@ private enum class QueueViewMode {
 fun PendingReasonsScreen(
     allTransactions: List<TransactionEntity>,
     pendingReasons: List<TransactionEntity>,
+    skippedReasons: List<TransactionEntity> = emptyList(),
+    reasonStats: ReasonQueueStats = remember(allTransactions) { InternalTransferEngine.computeReasonStats(allTransactions) },
     expenseCategories: List<ExpenseCategoryEntity>,
     expenseSubcategories: List<ExpenseSubcategoryEntity>,
     incomeCategories: List<IncomeCategoryEntity>,
@@ -112,6 +118,8 @@ fun PendingReasonsScreen(
     onConfirmSingle: (txId: Long, catId: Long?, subId: Long?, reasonText: String, notes: String, manualCounterparty: String?) -> Unit,
     onBatchConfirm: (txIds: List<Long>, expectedType: String, catId: Long?, subId: Long?, reasonText: String, notes: String) -> Unit,
     onSkip: (Long) -> Unit,
+    onPassAll: () -> Unit = {},
+    onUnskip: (Long) -> Unit = {},
     onOpenReasonDialog: (TransactionEntity) -> Unit,
     onScanInbox: () -> Unit
 ) {
@@ -120,34 +128,32 @@ fun PendingReasonsScreen(
     var selectionMode by remember { mutableStateOf(false) }
     val selectedIds = remember { mutableStateListOf<Long>() }
     var showBatchDialog by remember { mutableStateOf(false) }
+    var showPassAllConfirmDialog by remember { mutableStateOf(false) }
 
-    val totalCategorizable = remember(allTransactions) {
-        allTransactions.count { it.status != TransactionStatus.FAILED && !it.isInternalTransfer }
-    }
-    val completedCount = remember(totalCategorizable, pendingReasons.size) {
-        (totalCategorizable - pendingReasons.size).coerceAtLeast(0)
-    }
-    val completionFraction = remember(totalCategorizable, completedCount) {
-        if (totalCategorizable <= 0) 1f else (completedCount.toFloat() / totalCategorizable.toFloat()).coerceIn(0f, 1f)
-    }
+    val completionFraction = reasonStats.completionFraction
     val outgoingPendingCount = remember(pendingReasons) { pendingReasons.count { it.type == TransactionType.EXPENSE } }
     val incomingPendingCount = remember(pendingReasons) { pendingReasons.count { it.type == TransactionType.INCOME } }
-    val skippedPendingCount = remember(pendingReasons) { pendingReasons.count { it.reasonSkippedAt > 0L } }
 
-    val filteredQueue = remember(pendingReasons, filter) {
+    val isShowingSkipped = filter == PendingFilter.SKIPPED
+    val filteredQueue = remember(pendingReasons, skippedReasons, filter) {
         when (filter) {
             PendingFilter.ALL -> pendingReasons
             PendingFilter.OUTGOING -> pendingReasons.filter { it.type == TransactionType.EXPENSE }
             PendingFilter.INCOMING -> pendingReasons.filter { it.type == TransactionType.INCOME }
-            PendingFilter.SKIPPED -> pendingReasons.filter { it.reasonSkippedAt > 0L }
+            PendingFilter.SKIPPED -> skippedReasons
         }
     }
 
     // Keep selectedIds valid when queue updates
-    LaunchedEffect(pendingReasons) {
-        val validIds = pendingReasons.map { it.id }.toSet()
-        selectedIds.removeAll { it !in validIds }
-        if (selectedIds.isEmpty()) selectionMode = false
+    LaunchedEffect(pendingReasons, isShowingSkipped) {
+        if (isShowingSkipped) {
+            selectedIds.clear()
+            selectionMode = false
+        } else {
+            val validIds = pendingReasons.map { it.id }.toSet()
+            selectedIds.removeAll { it !in validIds }
+            if (selectedIds.isEmpty()) selectionMode = false
+        }
     }
 
     val selectedType: String? = remember(selectedIds.toList(), pendingReasons) {
@@ -157,7 +163,7 @@ fun PendingReasonsScreen(
 
     Scaffold(
         bottomBar = {
-            if (selectionMode && selectedIds.isNotEmpty() && selectedType != null) {
+            if (selectionMode && !isShowingSkipped && selectedIds.isNotEmpty() && selectedType != null) {
                 Surface(
                     tonalElevation = 6.dp,
                     shadowElevation = 8.dp,
@@ -204,14 +210,14 @@ fun PendingReasonsScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Completion Progress Header Card
+            // 4-Counter Summary & Completion Progress Card
             item {
                 SectionCard(
                     title = "Transaction Reason Progress",
-                    subtitle = if (totalCategorizable == 0) {
+                    subtitle = if (reasonStats.totalTransactions == 0) {
                         "Import bank or wallet SMS to build your queue"
                     } else {
-                        "$completedCount of $totalCategorizable categorized • ${pendingReasons.size} remaining"
+                        "${(completionFraction * 100).toInt()}% categorized • historical imports stay quiet"
                     },
                     trailing = {
                         FilledTonalButton(
@@ -230,7 +236,7 @@ fun PendingReasonsScreen(
                         }
                     }
                 ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         LinearProgressIndicator(
                             progress = { completionFraction },
                             modifier = Modifier
@@ -238,26 +244,86 @@ fun PendingReasonsScreen(
                                 .height(10.dp)
                                 .clip(RoundedCornerShape(6.dp))
                                 .testTag("pending_completion_progress"),
-                            color = if (pendingReasons.isEmpty()) EmeraldIncome else ElectricBlueBright,
+                            color = if (reasonStats.pendingReasons == 0) EmeraldIncome else ElectricBlueBright,
                             trackColor = MaterialTheme.colorScheme.surfaceVariant
                         )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "${(completionFraction * 100).toInt()}% Complete",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.Bold,
-                                color = if (pendingReasons.isEmpty()) EmeraldIncome else ElectricBlueBright
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                if (outgoingPendingCount > 0) {
-                                    BadgePill("$outgoingPendingCount Outgoing", CoralExpense)
+
+                        // Required 4 counters
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                ReasonStatPill(
+                                    label = "Total transactions",
+                                    value = reasonStats.totalTransactions.toString(),
+                                    accent = ElectricBlueBright,
+                                    modifier = Modifier.weight(1f).testTag("stat_total_transactions")
+                                )
+                                ReasonStatPill(
+                                    label = "Categorized",
+                                    value = reasonStats.categorizedTransactions.toString(),
+                                    accent = EmeraldIncome,
+                                    modifier = Modifier.weight(1f).testTag("stat_categorized_transactions")
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                ReasonStatPill(
+                                    label = "Pending reasons",
+                                    value = reasonStats.pendingReasons.toString(),
+                                    accent = AmberPending,
+                                    modifier = Modifier.weight(1f).testTag("stat_pending_reasons")
+                                )
+                                ReasonStatPill(
+                                    label = "Skipped",
+                                    value = reasonStats.skippedTransactions.toString(),
+                                    accent = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.weight(1f).testTag("stat_skipped_transactions")
+                                )
+                            }
+                        }
+
+                        // Bulk Actions Row
+                        if (pendingReasons.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = {
+                                        if (filter == PendingFilter.SKIPPED) filter = PendingFilter.ALL
+                                        viewMode = QueueViewMode.ONE_BY_ONE
+                                        selectionMode = false
+                                        selectedIds.clear()
+                                    },
+                                    modifier = Modifier.weight(1f).testTag("bulk_answer_pending_btn"),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+                                ) {
+                                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        "Answer Pending",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
-                                if (incomingPendingCount > 0) {
-                                    BadgePill("$incomingPendingCount Incoming", EmeraldIncome)
+                                OutlinedButton(
+                                    onClick = { showPassAllConfirmDialog = true },
+                                    modifier = Modifier.weight(1f).testTag("bulk_pass_all_btn"),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+                                ) {
+                                    Icon(Icons.Rounded.ClearAll, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        "Pass All",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
                             }
                         }
@@ -265,89 +331,16 @@ fun PendingReasonsScreen(
                 }
             }
 
-            if (pendingReasons.isEmpty()) {
-                item {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(20.dp),
-                        color = EmeraldIncome.copy(alpha = 0.09f),
-                        border = BorderStroke(1.dp, EmeraldIncome.copy(alpha = 0.4f))
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(24.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(54.dp)
-                                    .clip(CircleShape)
-                                    .background(EmeraldIncome.copy(alpha = 0.18f)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    Icons.Rounded.CheckCircle,
-                                    contentDescription = "All categorized",
-                                    tint = EmeraldIncome,
-                                    modifier = Modifier.size(30.dp)
-                                )
-                            }
-                            Text(
-                                text = "All Caught Up!",
-                                style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                text = if (totalCategorizable == 0) {
-                                    "No uncategorized transactions yet. Sync your device SMS inbox anytime to import bank and wallet alerts."
-                                } else {
-                                    "Every imported transaction has a saved reason. New bank or wallet SMS transactions will appear here automatically."
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-            } else {
-                // Mode Switcher (Queue List & Batch vs One-at-a-Time)
-                item {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        FilterChip(
-                            selected = viewMode == QueueViewMode.ONE_BY_ONE,
-                            onClick = {
-                                viewMode = QueueViewMode.ONE_BY_ONE
-                                selectionMode = false
-                                selectedIds.clear()
-                            },
-                            leadingIcon = { Icon(Icons.Rounded.ViewAgenda, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                            label = { Text("One at a Time") },
-                            modifier = Modifier.weight(1f).testTag("mode_one_by_one_chip")
-                        )
-                        FilterChip(
-                            selected = viewMode == QueueViewMode.QUEUE_LIST,
-                            onClick = { viewMode = QueueViewMode.QUEUE_LIST },
-                            leadingIcon = { Icon(Icons.Rounded.Checklist, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                            label = { Text("Queue & Batch") },
-                            modifier = Modifier.weight(1f).testTag("mode_queue_list_chip")
-                        )
-                    }
-                }
-
-                // Filter Chips (distinguish Outgoing / Incoming / Skipped)
+            // Filter Chips (Always visible when either active pending or skipped exists)
+            if (pendingReasons.isNotEmpty() || skippedReasons.isNotEmpty()) {
                 item {
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         item {
                             FilterChip(
                                 selected = filter == PendingFilter.ALL,
                                 onClick = { filter = PendingFilter.ALL },
-                                label = { Text("All (${pendingReasons.size})") }
+                                label = { Text("Pending (${pendingReasons.size})") },
+                                modifier = Modifier.testTag("filter_pending_all")
                             )
                         }
                         item {
@@ -364,19 +357,113 @@ fun PendingReasonsScreen(
                                 label = { Text("Incoming / ገቢ ($incomingPendingCount)") }
                             )
                         }
-                        if (skippedPendingCount > 0) {
-                            item {
-                                FilterChip(
-                                    selected = filter == PendingFilter.SKIPPED,
-                                    onClick = { filter = PendingFilter.SKIPPED },
-                                    label = { Text("Later ($skippedPendingCount)") }
+                        item {
+                            FilterChip(
+                                selected = filter == PendingFilter.SKIPPED,
+                                onClick = {
+                                    filter = PendingFilter.SKIPPED
+                                    viewMode = QueueViewMode.QUEUE_LIST
+                                },
+                                label = { Text("Skipped (${skippedReasons.size})") },
+                                modifier = Modifier.testTag("filter_pending_skipped")
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (filteredQueue.isEmpty()) {
+                item {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(20.dp),
+                        color = if (isShowingSkipped) MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                        else EmeraldIncome.copy(alpha = 0.09f),
+                        border = BorderStroke(
+                            1.dp,
+                            if (isShowingSkipped) MaterialTheme.colorScheme.outlineVariant
+                            else EmeraldIncome.copy(alpha = 0.4f)
+                        )
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(54.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (isShowingSkipped) MaterialTheme.colorScheme.surfaceVariant
+                                        else EmeraldIncome.copy(alpha = 0.18f)
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (isShowingSkipped) Icons.Rounded.SkipNext else Icons.Rounded.CheckCircle,
+                                    contentDescription = if (isShowingSkipped) "No skipped transactions" else "All caught up",
+                                    tint = if (isShowingSkipped) MaterialTheme.colorScheme.onSurfaceVariant else EmeraldIncome,
+                                    modifier = Modifier.size(30.dp)
                                 )
                             }
+                            Text(
+                                text = when {
+                                    isShowingSkipped -> "No Skipped Transactions"
+                                    filter == PendingFilter.OUTGOING -> "No Outgoing Pending Reasons"
+                                    filter == PendingFilter.INCOMING -> "No Incoming Pending Reasons"
+                                    else -> "All Caught Up!"
+                                },
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = when {
+                                    isShowingSkipped -> "Transactions you skip or dismiss with Pass All will appear here so you can answer them anytime."
+                                    reasonStats.totalTransactions == 0 -> "No uncategorized transactions yet. Sync your device SMS inbox anytime to import bank and wallet alerts."
+                                    skippedReasons.isNotEmpty() -> "Your active pending queue is empty. ${skippedReasons.size} skipped transaction(s) remain safely in your ledger and Skipped tab."
+                                    else -> "Every transaction has a saved reason. New bank or wallet SMS transactions will appear here automatically."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            } else {
+                // Mode Switcher (Queue List & Batch vs One-at-a-Time) for active queue
+                if (!isShowingSkipped) {
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            FilterChip(
+                                selected = viewMode == QueueViewMode.ONE_BY_ONE,
+                                onClick = {
+                                    viewMode = QueueViewMode.ONE_BY_ONE
+                                    selectionMode = false
+                                    selectedIds.clear()
+                                },
+                                leadingIcon = { Icon(Icons.Rounded.ViewAgenda, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                label = { Text("One at a Time") },
+                                modifier = Modifier.weight(1f).testTag("mode_one_by_one_chip")
+                            )
+                            FilterChip(
+                                selected = viewMode == QueueViewMode.QUEUE_LIST,
+                                onClick = { viewMode = QueueViewMode.QUEUE_LIST },
+                                leadingIcon = { Icon(Icons.Rounded.Checklist, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                label = { Text("Queue & Batch") },
+                                modifier = Modifier.weight(1f).testTag("mode_queue_list_chip")
+                            )
                         }
                     }
                 }
 
-                if (viewMode == QueueViewMode.ONE_BY_ONE) {
+                if (!isShowingSkipped && viewMode == QueueViewMode.ONE_BY_ONE) {
                     val activeItem = filteredQueue.firstOrNull()
                     if (activeItem != null) {
                         item(key = "focus_${activeItem.id}") {
@@ -398,48 +485,59 @@ fun PendingReasonsScreen(
                         }
                     }
                 } else {
-                    // Multi-select toggle bar
-                    item {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
+                    if (!isShowingSkipped) {
+                        // Multi-select toggle bar
+                        item {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = if (selectionMode) {
+                                        "Tap ${if (selectedType == TransactionType.INCOME) "incoming" else if (selectedType == TransactionType.EXPENSE) "outgoing" else ""} items to group together"
+                                    } else {
+                                        "${filteredQueue.size} pending in queue"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                TextButton(
+                                    onClick = {
+                                        if (selectionMode) {
+                                            selectionMode = false
+                                            selectedIds.clear()
+                                        } else {
+                                            selectionMode = true
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("toggle_batch_select_btn")
+                                ) {
+                                    Text(if (selectionMode) "Cancel Select" else "Select Multiple")
+                                }
+                            }
+                        }
+                    } else {
+                        item {
                             Text(
-                                text = if (selectionMode) {
-                                    "Tap ${if (selectedType == TransactionType.INCOME) "incoming" else if (selectedType == TransactionType.EXPENSE) "outgoing" else ""} items to group together"
-                                } else {
-                                    "${filteredQueue.size} pending in queue"
-                                },
+                                text = "${skippedReasons.size} skipped transaction(s) — kept safely in your ledger",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            TextButton(
-                                onClick = {
-                                    if (selectionMode) {
-                                        selectionMode = false
-                                        selectedIds.clear()
-                                    } else {
-                                        selectionMode = true
-                                    }
-                                },
-                                modifier = Modifier.testTag("toggle_batch_select_btn")
-                            ) {
-                                Text(if (selectionMode) "Cancel Select" else "Select Multiple")
-                            }
                         }
                     }
 
                     items(filteredQueue, key = { it.id }) { tx ->
                         val isSelected = tx.id in selectedIds
-                        val canSelect = !selectionMode || selectedType == null || tx.type == selectedType
+                        val canSelect = !isShowingSkipped && (!selectionMode || selectedType == null || tx.type == selectedType)
                         PendingQueueItemCard(
                             transaction = tx,
                             calendarSystem = preferences.calendarSystem,
                             defaultCurrency = preferences.currencyCode,
-                            selectionMode = selectionMode,
+                            selectionMode = !isShowingSkipped && selectionMode,
                             isSelected = isSelected,
                             canSelect = canSelect,
+                            isSkippedItem = isShowingSkipped,
                             loadSuggestions = loadSuggestions,
                             onToggleSelect = {
                                 if (!selectionMode) selectionMode = true
@@ -451,7 +549,8 @@ fun PendingReasonsScreen(
                                 }
                             },
                             onAnswerClick = { onOpenReasonDialog(tx) },
-                            onSkipClick = { onSkip(tx.id) }
+                            onSkipClick = { onSkip(tx.id) },
+                            onRestoreClick = { onUnskip(tx.id) }
                         )
                     }
                 }
@@ -459,6 +558,38 @@ fun PendingReasonsScreen(
 
             item { Spacer(modifier = Modifier.height(72.dp)) }
         }
+    }
+
+    if (showPassAllConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showPassAllConfirmDialog = false },
+            title = { Text("Pass All Pending Reasons?") },
+            text = {
+                Text(
+                    "All ${pendingReasons.size} unanswered reason request(s) will be dismissed from the pending queue.\n\n" +
+                        "• Your financial transactions will NOT be deleted.\n" +
+                        "• Account balances, dates, and amounts will NOT change.\n" +
+                        "• Already categorized transactions remain untouched.\n" +
+                        "• You can still answer any skipped transaction later from the Skipped tab or Ledger."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showPassAllConfirmDialog = false
+                        onPassAll()
+                    },
+                    modifier = Modifier.testTag("confirm_pass_all_btn")
+                ) {
+                    Text("Pass All (${pendingReasons.size})")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showPassAllConfirmDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 
     if (showBatchDialog && selectedIds.isNotEmpty() && selectedType != null) {
@@ -476,6 +607,40 @@ fun PendingReasonsScreen(
                 selectionMode = false
             }
         )
+    }
+}
+
+@Composable
+private fun ReasonStatPill(
+    label: String,
+    value: String,
+    accent: Color,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(12.dp),
+        color = accent.copy(alpha = 0.09f),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.25f))
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleMedium.copy(fontFamily = MonoFontFamily),
+                fontWeight = FontWeight.Bold,
+                color = accent
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }
 
@@ -759,10 +924,12 @@ private fun PendingQueueItemCard(
     selectionMode: Boolean,
     isSelected: Boolean,
     canSelect: Boolean,
+    isSkippedItem: Boolean = false,
     loadSuggestions: suspend (TransactionEntity) -> List<TransactionReasonSuggestion>,
     onToggleSelect: () -> Unit,
     onAnswerClick: () -> Unit,
-    onSkipClick: () -> Unit
+    onSkipClick: () -> Unit,
+    onRestoreClick: () -> Unit = {}
 ) {
     val isIncome = transaction.type == TransactionType.INCOME
     val accent = if (isIncome) EmeraldIncome else CoralExpense
@@ -796,7 +963,7 @@ private fun PendingQueueItemCard(
         color = if (isSelected) ElectricBlueBright.copy(alpha = 0.10f) else MaterialTheme.colorScheme.surface,
         border = BorderStroke(
             width = if (isSelected) 1.5.dp else 1.dp,
-            color = if (isSelected) ElectricBlueBright else accent.copy(alpha = 0.35f)
+            color = if (isSelected) ElectricBlueBright else if (isSkippedItem) MaterialTheme.colorScheme.outlineVariant else accent.copy(alpha = 0.35f)
         )
     ) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -842,8 +1009,8 @@ private fun PendingQueueItemCard(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         BadgePill(if (isIncome) "Incoming / ገቢ" else "Outgoing / ወጪ", accent)
-                        if (transaction.reasonSkippedAt > 0L) {
-                            BadgePill("Later", AmberPending)
+                        if (isSkippedItem || transaction.reasonSkippedAt > 0L) {
+                            BadgePill("Skipped", AmberPending)
                         }
                         Text(
                             text = "${transaction.bankName} • $dateText",
@@ -854,13 +1021,27 @@ private fun PendingQueueItemCard(
                         )
                     }
                 }
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = "${if (isIncome) "+" else "-"}${formatCurrency(transaction.amount, currency)}",
-                    style = MaterialTheme.typography.titleSmall.copy(fontFamily = MonoFontFamily),
-                    color = accent,
-                    fontWeight = FontWeight.Bold
-                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(
+                        text = "${if (isIncome) "+" else "-"}${formatCurrency(transaction.amount, currency)}",
+                        style = MaterialTheme.typography.titleSmall.copy(fontFamily = MonoFontFamily),
+                        color = accent,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                if (!selectionMode && !isSkippedItem) {
+                    IconButton(
+                        onClick = onSkipClick,
+                        modifier = Modifier.testTag("skip_reason_icon_${transaction.id}")
+                    ) {
+                        Icon(
+                            Icons.Rounded.SkipNext,
+                            contentDescription = "Skip reason request",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
             }
 
             if (topSuggestion != null) {
@@ -890,22 +1071,36 @@ private fun PendingQueueItemCard(
                     horizontalArrangement = Arrangement.End,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    TextButton(
-                        onClick = onSkipClick,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                    ) {
-                        Icon(Icons.Rounded.Schedule, contentDescription = null, modifier = Modifier.size(14.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Later", style = MaterialTheme.typography.labelMedium)
+                    if (isSkippedItem) {
+                        TextButton(
+                            onClick = onRestoreClick,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.testTag("restore_reason_btn_${transaction.id}")
+                        ) {
+                            Icon(Icons.Rounded.Restore, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Restore", style = MaterialTheme.typography.labelMedium)
+                        }
+                    } else {
+                        TextButton(
+                            onClick = onSkipClick,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.testTag("skip_reason_btn_${transaction.id}")
+                        ) {
+                            Icon(Icons.Rounded.SkipNext, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Pass / Skip", style = MaterialTheme.typography.labelMedium)
+                        }
                     }
                     Spacer(modifier = Modifier.width(6.dp))
                     Button(
                         onClick = onAnswerClick,
                         colors = ButtonDefaults.buttonColors(containerColor = accent),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("add_reason_btn_${transaction.id}")
                     ) {
                         Text(
-                            text = "Add Reason",
+                            text = if (isSkippedItem) "Answer Now" else "Add Reason",
                             style = MaterialTheme.typography.labelMedium,
                             color = Color.White
                         )

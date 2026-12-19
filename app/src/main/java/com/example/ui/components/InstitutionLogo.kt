@@ -2,35 +2,37 @@ package com.example.ui.components
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AccountBalance
+import androidx.compose.material.icons.rounded.AccountBalanceWallet
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.example.data.catalog.EthiopianInstitutionDirectory
 import com.example.data.catalog.FinancialInstitution
+import com.example.data.catalog.InstitutionKind
 
 /**
- * Consistent, distortion-free institution logo component.
+ * Consistent, distortion-free official institution logo component.
  *
- * - Renders an official bundled drawable asset (ContentScale.Fit) whenever logoResId is provided.
- * - Falls back cleanly to a standardized, brand-accented monogram badge displaying the institution's
- *   official initials (never substituting unrelated clip-art or fabricated imitations of brand marks).
+ * - Renders an official bundled drawable asset (ContentScale.Fit) inside a clean white container
+ *   with a subtle outline border so dark-ink and transparent logos remain legible in both light
+ *   and dark themes without stretching or clipping.
+ * - Falls back cleanly to a neutral icon (AccountBalance or AccountBalanceWallet) only when an
+ *   official logo asset is genuinely unavailable or the institution is "Other Bank".
  */
 @Composable
 fun InstitutionLogo(
@@ -56,23 +58,21 @@ fun InstitutionLogoBadge(
     size: Dp = 42.dp,
     modifier: Modifier = Modifier
 ) {
-    val cornerRadius = (size.value * 0.28f).dp
-    val primary = institution?.let { Color(it.primaryColorHex) } ?: Color(0xFF1D4ED8)
-    val secondary = institution?.let { Color(it.secondaryColorHex) } ?: Color(0xFF0EA5E9)
-    val initials = institution?.initials ?: deriveInitials(fallbackName)
-    val fontSize = when {
-        size <= 28.dp -> if (initials.length >= 3) 8.sp else 10.sp
-        size <= 36.dp -> if (initials.length >= 3) 10.sp else 12.sp
-        else -> if (initials.length >= 3) 11.5.sp else 14.sp
+    val cornerRadius = (size.value * 0.26f).coerceIn(4f, 14f).dp
+    val logoPadding = when {
+        size <= 20.dp -> 2.dp
+        size <= 28.dp -> 3.dp
+        size <= 38.dp -> 4.dp
+        else -> 5.dp
     }
-
     val logoRes = institution?.logoResId
     if (logoRes != null) {
+        val containerColor = institution.logoContainerColorHex?.let { Color(it) } ?: Color.White
         Surface(
             modifier = modifier.size(size),
             shape = RoundedCornerShape(cornerRadius),
-            color = Color.White,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            color = containerColor,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
         ) {
             Image(
                 painter = painterResource(id = logoRes),
@@ -80,42 +80,34 @@ fun InstitutionLogoBadge(
                 contentScale = ContentScale.Fit,
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(4.dp)
+                    .padding(logoPadding)
             )
         }
     } else {
+        val isWallet = institution?.kind == InstitutionKind.WALLET ||
+            fallbackName.contains("wallet", ignoreCase = true) ||
+            fallbackName.contains("birr", ignoreCase = true) ||
+            fallbackName.contains("pay", ignoreCase = true) ||
+            fallbackName.contains("cash", ignoreCase = true)
+        val contentDesc = institution?.officialName ?: fallbackName.ifBlank { "Financial institution" }
         Surface(
             modifier = modifier.size(size),
             shape = RoundedCornerShape(cornerRadius),
-            border = BorderStroke(1.dp, primary.copy(alpha = 0.28f))
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
         ) {
             Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.linearGradient(
-                            colors = listOf(primary, primary.copy(alpha = 0.85f), secondary.copy(alpha = 0.90f))
-                        )
-                    ),
+                modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center
             ) {
-                Text(
-                    text = initials,
-                    color = Color.White,
-                    fontSize = fontSize,
-                    fontWeight = FontWeight.ExtraBold,
-                    maxLines = 1
+                Icon(
+                    imageVector = if (isWallet) Icons.Rounded.AccountBalanceWallet else Icons.Rounded.AccountBalance,
+                    contentDescription = contentDesc,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size((size.value * 0.56f).dp)
                 )
             }
         }
     }
 }
 
-private fun deriveInitials(name: String): String {
-    val words = name.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
-    return when {
-        words.isEmpty() -> "BF"
-        words.size == 1 -> words[0].take(2).uppercase()
-        else -> (words[0].take(1) + words[1].take(1)).uppercase()
-    }
-}

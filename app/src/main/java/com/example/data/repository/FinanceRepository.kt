@@ -26,6 +26,7 @@ import com.example.data.db.TransactionStatus
 import com.example.data.db.TransactionSubtype
 import com.example.data.db.TransactionType
 import com.example.data.db.UserPreferenceEntity
+import com.example.domain.InternalTransferEngine
 import com.example.domain.ReasonSuggestionEngine
 import com.example.domain.TransactionReasonSuggestion
 import kotlinx.coroutines.Dispatchers
@@ -72,6 +73,7 @@ class FinanceRepository(private val db: AppDatabase) {
     val transactions: Flow<List<TransactionEntity>> = db.transactionDao().observeAll()
     val pendingExpenses: Flow<List<TransactionEntity>> = db.transactionDao().observePendingExpenses()
     val pendingReasons: Flow<List<TransactionEntity>> = db.transactionDao().observePendingReasons()
+    val skippedReasons: Flow<List<TransactionEntity>> = db.transactionDao().observeSkippedReasons()
     val incomeCategories: Flow<List<IncomeCategoryEntity>> = db.incomeCategoryDao().observeAll()
     val expenseCategories: Flow<List<ExpenseCategoryEntity>> = db.expenseCategoryDao().observeAll()
     val expenseSubcategories: Flow<List<ExpenseSubcategoryEntity>> = db.expenseSubcategoryDao().observeAll()
@@ -470,19 +472,22 @@ class FinanceRepository(private val db: AppDatabase) {
 
         val cleanRef = referenceNumber.trim()
         val rawCounterparty = counterpartyName.trim()
-        // Never invent a recipient or sender name for SMS / DEBIT transactions
-        val cleanCounterparty = if (rawCounterparty.isNotEmpty()) {
+        // Never invent a recipient, sender, or institution name when absent
+        val cleanCounterparty = if (rawCounterparty.isNotEmpty() && !com.example.domain.InternalTransferEngine.isUnidentifiedInstitutionName(rawCounterparty)) {
             rawCounterparty
-        } else if (transactionSubtype == TransactionSubtype.DEBIT || isSms) {
-            ""
         } else {
-            if (type == TransactionType.INCOME) "Unknown Sender" else "Unknown Recipient"
+            ""
         }
         val normalizedKey = normalizeKey(cleanCounterparty)
 
-        // Duplicate Check 1: Reference number
+        // Duplicate Check 1: Reference number (allow opposite-direction leg from a DIFFERENT institution
+        // so cross-bank internal transfers sharing one reference number can both be recorded and linked)
         if (cleanRef.isNotEmpty()) {
-            val existingByRef = db.transactionDao().findByReference(cleanRef)
+            val existingByRef = db.transactionDao().findAllByReference(cleanRef)
+                .firstOrNull { ex ->
+                    ex.institutionId.equals(resolvedInstitutionId, ignoreCase = true) &&
+                        ex.type == type
+                }
             if (existingByRef != null) {
                 return@withContext SaveTransactionResult.Duplicate(
                     existingByRef.id,
@@ -678,38 +683,108 @@ class FinanceRepository(private val db: AppDatabase) {
         } else {
             TransactionType.EXPENSE
         }
-        val windowMillis = 15 * 60_000L
-        val candidates = db.transactionDao().findPotentialTransferCounterparts(
+
+        // Gather both same-reference candidates (up to 24h) and time-window candidates (15 min)
+        val candidateMap = LinkedHashMap<Long, TransactionEntity>()
+        if (saved.referenceNumber.isNotBlank()) {
+            db.transactionDao().findAllByReference(saved.referenceNumber.trim()).forEach { c ->
+                candidateMap[c.id] = c
+            }
+        }
+        db.transactionDao().findPotentialTransferCounterparts(
             excludeId = saved.id,
             oppositeType = oppositeType,
             currency = saved.currency,
             timestampMillis = saved.timestampEpochMillis,
-            windowMillis = windowMillis
-        )
-        val match = candidates.firstOrNull { candidate ->
-            if (candidate.linkedTransferId != null) return@firstOrNull false
-            val isDifferentAccount = when {
-                saved.accountId != null && candidate.accountId != null ->
-                    saved.accountId != candidate.accountId
-                else -> !saved.institutionId.equals(candidate.institutionId, ignoreCase = true)
-            }
-            if (!isDifferentAccount) return@firstOrNull false
-            val principalDiff = abs(saved.baseAmount - candidate.baseAmount)
-            val totalDiff = abs(saved.amount - candidate.amount)
-            principalDiff <= 0.05 || totalDiff <= 0.05
-        } ?: return saved
+            windowMillis = InternalTransferEngine.AMOUNT_TIME_WINDOW_MS
+        ).forEach { c ->
+            candidateMap[c.id] = c
+        }
+
+        val match = InternalTransferEngine.findUnambiguousMatch(
+            saved = saved,
+            candidates = candidateMap.values.toList()
+        ) ?: return saved
 
         db.transactionDao().setInternalTransferLink(saved.id, true, match.id)
         db.transactionDao().setInternalTransferLink(match.id, true, saved.id)
         return saved.copy(
             isInternalTransfer = true,
             linkedTransferId = match.id,
-            status = TransactionStatus.CONFIRMED
+            status = TransactionStatus.CONFIRMED,
+            reasonSkippedAt = 0L
         )
     }
 
+    /**
+     * Manually links two opposite-direction transactions as a single confirmed internal transfer
+     * between the user's own banks or wallets. Never deletes either SMS/ledger record.
+     */
+    suspend fun linkTransactionsAsTransfer(txIdA: Long, txIdB: Long): Boolean = withContext(Dispatchers.IO) {
+        if (txIdA == txIdB) return@withContext false
+        val a = db.transactionDao().getById(txIdA) ?: return@withContext false
+        val b = db.transactionDao().getById(txIdB) ?: return@withContext false
+        if (a.status == TransactionStatus.FAILED || b.status == TransactionStatus.FAILED) return@withContext false
+        if (a.type == b.type) return@withContext false
+        if (!a.currency.equals(b.currency, ignoreCase = true)) return@withContext false
+
+        // Unlink any stale previous partner cleanly
+        a.linkedTransferId?.takeIf { it != b.id }?.let { oldId ->
+            db.transactionDao().setInternalTransferLink(oldId, false, null)
+        }
+        b.linkedTransferId?.takeIf { it != a.id }?.let { oldId ->
+            db.transactionDao().setInternalTransferLink(oldId, false, null)
+        }
+
+        db.transactionDao().setInternalTransferLink(a.id, true, b.id)
+        db.transactionDao().setInternalTransferLink(b.id, true, a.id)
+        recomputeCounterpartyTotals()
+        true
+    }
+
+    suspend fun unlinkInternalTransfer(txId: Long) = withContext(Dispatchers.IO) {
+        val tx = db.transactionDao().getById(txId) ?: return@withContext
+        val linkedId = tx.linkedTransferId
+        db.transactionDao().setInternalTransferLink(txId, false, null)
+        if (linkedId != null) {
+            db.transactionDao().setInternalTransferLink(linkedId, false, null)
+        }
+        recomputeCounterpartyTotals()
+    }
+
+    /**
+     * Returns opposite-direction unlinked transactions sorted by transfer match likelihood
+     * so users can manually link two records as one internal transfer.
+     */
+    suspend fun findManualTransferLinkCandidates(txId: Long): List<TransactionEntity> =
+        withContext(Dispatchers.IO) {
+            val tx = db.transactionDao().getById(txId) ?: return@withContext emptyList()
+            val all = db.transactionDao().getAllOnce()
+            all.filter { candidate ->
+                candidate.id != tx.id &&
+                    candidate.status != TransactionStatus.FAILED &&
+                    !candidate.isInternalTransfer &&
+                    candidate.type != tx.type &&
+                    candidate.currency.equals(tx.currency, ignoreCase = true)
+            }.sortedWith(
+                compareByDescending<TransactionEntity> {
+                    tx.referenceNumber.isNotBlank() && it.referenceNumber.equals(tx.referenceNumber, ignoreCase = true)
+                }.thenByDescending {
+                    InternalTransferEngine.amountsCompatible(tx, it)
+                }.thenByDescending {
+                    InternalTransferEngine.isDifferentOwnAccount(tx, it)
+                }.thenBy {
+                    abs(it.timestampEpochMillis - tx.timestampEpochMillis)
+                }
+            ).take(25)
+        }
+
     suspend fun getPendingReasonsOnce(): List<TransactionEntity> = withContext(Dispatchers.IO) {
         db.transactionDao().getPendingReasonsOnce()
+    }
+
+    suspend fun getSkippedReasonsOnce(): List<TransactionEntity> = withContext(Dispatchers.IO) {
+        db.transactionDao().getSkippedReasonsOnce()
     }
 
     /**
@@ -859,13 +934,32 @@ class FinanceRepository(private val db: AppDatabase) {
     }
 
     /**
-     * Marks a pending transaction as skipped for now so the user can answer it later.
-     * Keeps status = PENDING_REASON and never saves an unconfirmed or fake reason.
+     * Marks a pending transaction as skipped/passed so it is removed from the active
+     * pending-reasons queue while keeping the real financial transaction in the ledger.
+     * Users can still answer skipped transactions later. Never deletes data or alters balances.
      */
     suspend fun skipTransactionReason(transactionId: Long) = withContext(Dispatchers.IO) {
         val existing = db.transactionDao().getById(transactionId) ?: return@withContext
-        if (existing.status == TransactionStatus.PENDING_REASON) {
+        if (existing.status == TransactionStatus.PENDING_REASON && !existing.isInternalTransfer) {
             db.transactionDao().markReasonSkipped(transactionId, System.currentTimeMillis())
+        }
+    }
+
+    /**
+     * Dismisses all currently active pending reason requests from the queue (marks as skipped).
+     * Never deletes transactions, modifies balances/dates/amounts, or touches categorized items.
+     */
+    suspend fun passAllPendingReasons(): Int = withContext(Dispatchers.IO) {
+        db.transactionDao().passAllPendingReasons(System.currentTimeMillis())
+    }
+
+    /**
+     * Restores a skipped transaction back to the active pending-reasons queue.
+     */
+    suspend fun unskipTransactionReason(transactionId: Long) = withContext(Dispatchers.IO) {
+        val existing = db.transactionDao().getById(transactionId) ?: return@withContext
+        if (existing.status == TransactionStatus.PENDING_REASON && existing.reasonSkippedAt > 0L) {
+            db.transactionDao().markReasonSkipped(transactionId, 0L)
         }
     }
 

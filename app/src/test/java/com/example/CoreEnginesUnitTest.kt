@@ -199,18 +199,22 @@ class CoreEnginesUnitTest {
             tenants = tenants,
             rentalPayments = rentPayments
         )
-        assertEquals(8, exportRes.sheetCount)
+        assertEquals(6, exportRes.sheetCount)
         assertTrue(baos.size() > 1500)
 
-        // Inspect ZIP entries to confirm all 8 sheets, styles, formulas, and charts exist
+        // Inspect ZIP entries to confirm all 6 required sheets, styles, formulas, and charts exist
         val entryNames = mutableSetOf<String>()
+        var workbookXml = ""
         var summarySheetXml = ""
+        var transfersSheetXml = ""
         ZipInputStream(ByteArrayInputStream(baos.toByteArray())).use { zis ->
             var entry = zis.nextEntry
             while (entry != null) {
                 entryNames += entry.name
-                if (entry.name == "xl/worksheets/sheet4.xml") {
-                    summarySheetXml = zis.readBytes().toString(Charsets.UTF_8)
+                when (entry.name) {
+                    "xl/workbook.xml" -> workbookXml = zis.readBytes().toString(Charsets.UTF_8)
+                    "xl/worksheets/sheet1.xml" -> summarySheetXml = zis.readBytes().toString(Charsets.UTF_8)
+                    "xl/worksheets/sheet5.xml" -> transfersSheetXml = zis.readBytes().toString(Charsets.UTF_8)
                 }
                 zis.closeEntry()
                 entry = zis.nextEntry
@@ -218,10 +222,19 @@ class CoreEnginesUnitTest {
         }
         assertTrue(entryNames.contains("xl/workbook.xml"))
         assertTrue(entryNames.contains("xl/styles.xml"))
-        assertTrue(entryNames.contains("xl/worksheets/sheet8.xml"))
+        assertTrue(entryNames.contains("xl/worksheets/sheet6.xml"))
+        assertFalse(entryNames.contains("xl/worksheets/sheet7.xml"))
         assertTrue(entryNames.contains("xl/charts/chart1.xml"))
+        assertTrue(workbookXml.contains("name=\"Financial Summary\""))
+        assertTrue(workbookXml.contains("name=\"All Transactions\""))
+        assertTrue(workbookXml.contains("name=\"Income\""))
+        assertTrue(workbookXml.contains("name=\"Expenses\""))
+        assertTrue(workbookXml.contains("name=\"Internal Transfers\""))
+        assertTrue(workbookXml.contains("name=\"Account Balances\""))
         assertTrue(summarySheetXml.contains("<f>B2-B3</f>"))
         assertTrue(summarySheetXml.contains("<conditionalFormatting"))
+        assertTrue(transfersSheetXml.contains("From Institution"))
+        assertTrue(transfersSheetXml.contains("To Institution"))
     }
 
     @Test

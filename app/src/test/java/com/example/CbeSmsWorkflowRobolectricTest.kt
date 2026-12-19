@@ -400,7 +400,7 @@ class CbeSmsWorkflowRobolectricTest {
         ZipInputStream(ByteArrayInputStream(baos.toByteArray())).use { zis ->
             var entry = zis.nextEntry
             while (entry != null) {
-                if (entry.name == "xl/worksheets/sheet4.xml") {
+                if (entry.name == "xl/worksheets/sheet1.xml") {
                     summaryXml = zis.readBytes().toString(Charsets.UTF_8)
                 }
                 zis.closeEntry()

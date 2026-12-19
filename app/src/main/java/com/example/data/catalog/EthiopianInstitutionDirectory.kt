@@ -1,6 +1,7 @@
 package com.example.data.catalog
 
 import androidx.annotation.DrawableRes
+import com.example.R
 
 object InstitutionKind {
     const val BANK = "BANK"
@@ -35,7 +36,8 @@ data class FinancialInstitution(
     val operatorOrParent: String = "",
     val nbeReferenceNote: String = "",
     val defaultAccountType: String = if (kind == InstitutionKind.WALLET) "MOBILE_WALLET" else "SAVINGS",
-    @DrawableRes val logoResId: Int? = null
+    @DrawableRes val logoResId: Int? = null,
+    val logoContainerColorHex: Long? = null
 ) {
     val name: String get() = officialName
     val formerNames: List<String> get() = formerOrAliasNames
@@ -82,7 +84,8 @@ object EthiopianInstitutionDirectory {
             primaryColorHex = 0xFF6B21A8,
             secondaryColorHex = 0xFFD97706,
             formerOrAliasNames = listOf("CBE", "Commercial Bank"),
-            nbeReferenceNote = "State-Owned Commercial Bank • NBE Registered"
+            nbeReferenceNote = "State-Owned Commercial Bank • NBE Registered",
+            logoResId = R.drawable.logo_cbe
         ),
         FinancialInstitution(
             id = "dbe",
@@ -95,7 +98,8 @@ object EthiopianInstitutionDirectory {
             smsSupport = SmsSupportLevel.MANUAL_ONLY,
             primaryColorHex = 0xFF0F766E,
             secondaryColorHex = 0xFF14B8A6,
-            nbeReferenceNote = "State-Owned Policy Bank • NBE Registered"
+            nbeReferenceNote = "State-Owned Policy Bank • NBE Registered",
+            logoResId = R.drawable.logo_dbe
         ),
 
         // Private Commercial, Specialized & Full-Fledged Interest-Free Banks (NBE Official Registry)
@@ -111,7 +115,8 @@ object EthiopianInstitutionDirectory {
             primaryColorHex = 0xFF1E3A8A,
             secondaryColorHex = 0xFFEA580C,
             formerOrAliasNames = listOf("Awash International Bank", "Awash Bank S.C."),
-            nbeReferenceNote = "Private Commercial Bank • NBE Registered"
+            nbeReferenceNote = "Private Commercial Bank • NBE Registered",
+            logoResId = R.drawable.logo_awash
         ),
         FinancialInstitution(
             id = "dashen",
@@ -125,7 +130,8 @@ object EthiopianInstitutionDirectory {
             primaryColorHex = 0xFF1D4ED8,
             secondaryColorHex = 0xFF38BDF8,
             formerOrAliasNames = listOf("Dashen Bank S.C."),
-            nbeReferenceNote = "Private Commercial Bank • NBE Registered"
+            nbeReferenceNote = "Private Commercial Bank • NBE Registered",
+            logoResId = R.drawable.logo_dashen
         ),
         FinancialInstitution(
             id = "boa",
@@ -139,7 +145,8 @@ object EthiopianInstitutionDirectory {
             primaryColorHex = 0xFFB45309,
             secondaryColorHex = 0xFFF59E0B,
             formerOrAliasNames = listOf("Abyssinia Bank", "BoA"),
-            nbeReferenceNote = "Private Commercial Bank • NBE Registered"
+            nbeReferenceNote = "Private Commercial Bank • NBE Registered",
+            logoResId = R.drawable.logo_boa
         ),
         FinancialInstitution(
             id = "wegagen",
@@ -153,7 +160,8 @@ object EthiopianInstitutionDirectory {
             primaryColorHex = 0xFFEA580C,
             secondaryColorHex = 0xFF1E3A8A,
             formerOrAliasNames = listOf("Wegagen Bank S.C."),
-            nbeReferenceNote = "Private Commercial Bank • NBE Registered"
+            nbeReferenceNote = "Private Commercial Bank • NBE Registered",
+            logoResId = R.drawable.logo_wegagen
         ),
         FinancialInstitution(
             id = "hibret",
@@ -167,7 +175,8 @@ object EthiopianInstitutionDirectory {
             primaryColorHex = 0xFF0E7490,
             secondaryColorHex = 0xFF7C3AED,
             formerOrAliasNames = listOf("United Bank", "United Bank S.C.", "Hibret Bank S.C."),
-            nbeReferenceNote = "Formerly United Bank S.C. • NBE Registered"
+            nbeReferenceNote = "Formerly United Bank S.C. • NBE Registered",
+            logoResId = R.drawable.logo_hibret
         ),
         FinancialInstitution(
             id = "nib",
@@ -181,7 +190,8 @@ object EthiopianInstitutionDirectory {
             primaryColorHex = 0xFF92400E,
             secondaryColorHex = 0xFFFACC15,
             formerOrAliasNames = listOf("Nib Bank", "NIB"),
-            nbeReferenceNote = "Private Commercial Bank • NBE Registered"
+            nbeReferenceNote = "Private Commercial Bank • NBE Registered",
+            logoResId = R.drawable.logo_nib
         ),
         FinancialInstitution(
             id = "coop",
@@ -195,7 +205,8 @@ object EthiopianInstitutionDirectory {
             primaryColorHex = 0xFF0284C7,
             secondaryColorHex = 0xFF1E293B,
             formerOrAliasNames = listOf("Coop Bank", "CBO", "CoopBank"),
-            nbeReferenceNote = "Private Commercial Bank • NBE Registered"
+            nbeReferenceNote = "Private Commercial Bank • NBE Registered",
+            logoResId = R.drawable.logo_coop
         ),
         FinancialInstitution(
             id = "lion",
@@ -209,7 +220,8 @@ object EthiopianInstitutionDirectory {
             primaryColorHex = 0xFF0369A1,
             secondaryColorHex = 0xFFD97706,
             formerOrAliasNames = listOf("Anbesa Bank", "Anbessa Bank", "LIB"),
-            nbeReferenceNote = "Also known as Anbesa Bank • NBE Registered"
+            nbeReferenceNote = "Also known as Anbesa Bank • NBE Registered",
+            logoResId = R.drawable.logo_lion
         ),
         FinancialInstitution(
             id = "zemen",
@@ -223,7 +235,8 @@ object EthiopianInstitutionDirectory {
             primaryColorHex = 0xFFB91C1C,
             secondaryColorHex = 0xFF1E293B,
             formerOrAliasNames = listOf("Zemen Bank S.C."),
-            nbeReferenceNote = "Private Commercial Bank • NBE Registered"
+            nbeReferenceNote = "Private Commercial Bank • NBE Registered",
+            logoResId = R.drawable.logo_zemen
         ),
         FinancialInstitution(
             id = "oromia",
@@ -237,7 +250,8 @@ object EthiopianInstitutionDirectory {
             primaryColorHex = 0xFF15803D,
             secondaryColorHex = 0xFF0284C7,
             formerOrAliasNames = listOf("Oromia International Bank", "OIB", "Oromia Bank S.C."),
-            nbeReferenceNote = "Formerly Oromia International Bank • NBE Registered"
+            nbeReferenceNote = "Formerly Oromia International Bank • NBE Registered",
+            logoResId = R.drawable.logo_oromia
         ),
         FinancialInstitution(
             id = "berhan",
@@ -251,7 +265,8 @@ object EthiopianInstitutionDirectory {
             primaryColorHex = 0xFF1E40AF,
             secondaryColorHex = 0xFFF59E0B,
             formerOrAliasNames = listOf("Berhan International Bank", "Berhan Bank S.C."),
-            nbeReferenceNote = "Private Commercial Bank • NBE Registered"
+            nbeReferenceNote = "Private Commercial Bank • NBE Registered",
+            logoResId = R.drawable.logo_berhan
         ),
         FinancialInstitution(
             id = "bunna",
@@ -265,7 +280,8 @@ object EthiopianInstitutionDirectory {
             primaryColorHex = 0xFF78350F,
             secondaryColorHex = 0xFFD97706,
             formerOrAliasNames = listOf("Bunna International Bank", "Bunna Bank S.C."),
-            nbeReferenceNote = "Private Commercial Bank • NBE Registered"
+            nbeReferenceNote = "Private Commercial Bank • NBE Registered",
+            logoResId = R.drawable.logo_bunna
         ),
         FinancialInstitution(
             id = "abay",
@@ -279,7 +295,8 @@ object EthiopianInstitutionDirectory {
             primaryColorHex = 0xFF1D4ED8,
             secondaryColorHex = 0xFF0EA5E9,
             formerOrAliasNames = listOf("Abay Bank S.C."),
-            nbeReferenceNote = "Private Commercial Bank • NBE Registered"
+            nbeReferenceNote = "Private Commercial Bank • NBE Registered",
+            logoResId = R.drawable.logo_abay
         ),
         FinancialInstitution(
             id = "addis",
@@ -293,7 +310,8 @@ object EthiopianInstitutionDirectory {
             primaryColorHex = 0xFF0284C7,
             secondaryColorHex = 0xFFEAB308,
             formerOrAliasNames = listOf("AdIB"),
-            nbeReferenceNote = "Private Commercial Bank • NBE Registered"
+            nbeReferenceNote = "Private Commercial Bank • NBE Registered",
+            logoResId = R.drawable.logo_addis
         ),
         FinancialInstitution(
             id = "enat",
@@ -307,7 +325,8 @@ object EthiopianInstitutionDirectory {
             primaryColorHex = 0xFF9D174D,
             secondaryColorHex = 0xFFF43F5E,
             formerOrAliasNames = listOf("Enat Bank S.C."),
-            nbeReferenceNote = "Private Commercial Bank • NBE Registered"
+            nbeReferenceNote = "Private Commercial Bank • NBE Registered",
+            logoResId = R.drawable.logo_enat
         ),
         FinancialInstitution(
             id = "global",
@@ -321,7 +340,8 @@ object EthiopianInstitutionDirectory {
             primaryColorHex = 0xFF1E3A8A,
             secondaryColorHex = 0xFF10B981,
             formerOrAliasNames = listOf("Debub Global Bank", "Debub Global Bank S.C."),
-            nbeReferenceNote = "Formerly Debub Global Bank • NBE Registered"
+            nbeReferenceNote = "Formerly Debub Global Bank • NBE Registered",
+            logoResId = R.drawable.logo_global
         ),
         FinancialInstitution(
             id = "zamzam",
@@ -335,7 +355,8 @@ object EthiopianInstitutionDirectory {
             primaryColorHex = 0xFF047857,
             secondaryColorHex = 0xFFD97706,
             defaultAccountType = "INTEREST_FREE",
-            nbeReferenceNote = "Full-Fledged Interest-Free Bank • NBE Registered"
+            nbeReferenceNote = "Full-Fledged Interest-Free Bank • NBE Registered",
+            logoResId = R.drawable.logo_zamzam
         ),
         FinancialInstitution(
             id = "hijra",
@@ -349,7 +370,8 @@ object EthiopianInstitutionDirectory {
             primaryColorHex = 0xFF065F46,
             secondaryColorHex = 0xFF34D399,
             defaultAccountType = "INTEREST_FREE",
-            nbeReferenceNote = "Full-Fledged Interest-Free Bank • NBE Registered"
+            nbeReferenceNote = "Full-Fledged Interest-Free Bank • NBE Registered",
+            logoResId = R.drawable.logo_hijra
         ),
         FinancialInstitution(
             id = "goh_betoch",
@@ -362,7 +384,8 @@ object EthiopianInstitutionDirectory {
             smsSupport = SmsSupportLevel.MANUAL_ONLY,
             primaryColorHex = 0xFF334155,
             secondaryColorHex = 0xFFF59E0B,
-            nbeReferenceNote = "Mortgage & Housing Bank • NBE Registered"
+            nbeReferenceNote = "Mortgage & Housing Bank • NBE Registered",
+            logoResId = R.drawable.logo_goh_betoch
         ),
         FinancialInstitution(
             id = "siinqee",
@@ -375,7 +398,8 @@ object EthiopianInstitutionDirectory {
             smsSupport = SmsSupportLevel.MANUAL_ONLY,
             primaryColorHex = 0xFF166534,
             secondaryColorHex = 0xFF84CC16,
-            nbeReferenceNote = "Private Commercial Bank • NBE Registered"
+            nbeReferenceNote = "Private Commercial Bank • NBE Registered",
+            logoResId = R.drawable.logo_siinqee
         ),
         FinancialInstitution(
             id = "amhara",
@@ -388,7 +412,8 @@ object EthiopianInstitutionDirectory {
             smsSupport = SmsSupportLevel.MANUAL_ONLY,
             primaryColorHex = 0xFF1E3A8A,
             secondaryColorHex = 0xFFDC2626,
-            nbeReferenceNote = "Private Commercial Bank • NBE Registered"
+            nbeReferenceNote = "Private Commercial Bank • NBE Registered",
+            logoResId = R.drawable.logo_amhara
         ),
         FinancialInstitution(
             id = "ahadu",
@@ -401,7 +426,8 @@ object EthiopianInstitutionDirectory {
             smsSupport = SmsSupportLevel.MANUAL_ONLY,
             primaryColorHex = 0xFF7F1D1D,
             secondaryColorHex = 0xFFD97706,
-            nbeReferenceNote = "Private Commercial Bank • NBE Registered"
+            nbeReferenceNote = "Private Commercial Bank • NBE Registered",
+            logoResId = R.drawable.logo_ahadu
         ),
         FinancialInstitution(
             id = "tsehay",
@@ -414,7 +440,8 @@ object EthiopianInstitutionDirectory {
             smsSupport = SmsSupportLevel.MANUAL_ONLY,
             primaryColorHex = 0xFFB45309,
             secondaryColorHex = 0xFFFBBF24,
-            nbeReferenceNote = "Private Commercial Bank • NBE Registered"
+            nbeReferenceNote = "Private Commercial Bank • NBE Registered",
+            logoResId = R.drawable.logo_tsehay
         ),
         FinancialInstitution(
             id = "tsedey",
@@ -427,7 +454,8 @@ object EthiopianInstitutionDirectory {
             smsSupport = SmsSupportLevel.MANUAL_ONLY,
             primaryColorHex = 0xFF15803D,
             secondaryColorHex = 0xFF22C55E,
-            nbeReferenceNote = "Private Commercial Bank • NBE Registered"
+            nbeReferenceNote = "Private Commercial Bank • NBE Registered",
+            logoResId = R.drawable.logo_tsedey
         ),
         FinancialInstitution(
             id = "gadaa",
@@ -440,7 +468,8 @@ object EthiopianInstitutionDirectory {
             smsSupport = SmsSupportLevel.MANUAL_ONLY,
             primaryColorHex = 0xFF991B1B,
             secondaryColorHex = 0xFF0F172A,
-            nbeReferenceNote = "Private Commercial Bank • NBE Registered"
+            nbeReferenceNote = "Private Commercial Bank • NBE Registered",
+            logoResId = R.drawable.logo_gadaa
         ),
         FinancialInstitution(
             id = "omo",
@@ -453,7 +482,8 @@ object EthiopianInstitutionDirectory {
             smsSupport = SmsSupportLevel.MANUAL_ONLY,
             primaryColorHex = 0xFF0369A1,
             secondaryColorHex = 0xFF0D9488,
-            nbeReferenceNote = "Private Commercial Bank • NBE Registered"
+            nbeReferenceNote = "Private Commercial Bank • NBE Registered",
+            logoResId = R.drawable.logo_omo
         ),
         FinancialInstitution(
             id = "sidama",
@@ -466,7 +496,9 @@ object EthiopianInstitutionDirectory {
             smsSupport = SmsSupportLevel.MANUAL_ONLY,
             primaryColorHex = 0xFF0F766E,
             secondaryColorHex = 0xFF10B981,
-            nbeReferenceNote = "Private Commercial Bank • NBE Registered"
+            nbeReferenceNote = "Private Commercial Bank • NBE Registered",
+            logoResId = R.drawable.logo_sidama,
+            logoContainerColorHex = 0xFF0F766E
         ),
         FinancialInstitution(
             id = "rammis",
@@ -480,7 +512,8 @@ object EthiopianInstitutionDirectory {
             primaryColorHex = 0xFF064E3B,
             secondaryColorHex = 0xFF10B981,
             defaultAccountType = "INTEREST_FREE",
-            nbeReferenceNote = "Full-Fledged Interest-Free Bank • NBE Registered"
+            nbeReferenceNote = "Full-Fledged Interest-Free Bank • NBE Registered",
+            logoResId = R.drawable.logo_rammis
         ),
         FinancialInstitution(
             id = "siket",
@@ -493,7 +526,8 @@ object EthiopianInstitutionDirectory {
             smsSupport = SmsSupportLevel.MANUAL_ONLY,
             primaryColorHex = 0xFF1D4ED8,
             secondaryColorHex = 0xFF10B981,
-            nbeReferenceNote = "Private Commercial Bank • NBE Registered"
+            nbeReferenceNote = "Private Commercial Bank • NBE Registered",
+            logoResId = R.drawable.logo_siket
         ),
         FinancialInstitution(
             id = "shabelle",
@@ -507,7 +541,8 @@ object EthiopianInstitutionDirectory {
             primaryColorHex = 0xFF047857,
             secondaryColorHex = 0xFF0EA5E9,
             defaultAccountType = "INTEREST_FREE",
-            nbeReferenceNote = "Full-Fledged Interest-Free Bank • NBE Registered"
+            nbeReferenceNote = "Full-Fledged Interest-Free Bank • NBE Registered",
+            logoResId = R.drawable.logo_shabelle
         )
     )
 
@@ -526,7 +561,8 @@ object EthiopianInstitutionDirectory {
             secondaryColorHex = 0xFF8CC63F,
             formerOrAliasNames = listOf("Ethio Telecom", "127"),
             operatorOrParent = "Ethio Telecom",
-            nbeReferenceNote = "NBE Licensed PII (NPS PII/01/2021) • Commercialized"
+            nbeReferenceNote = "NBE Licensed PII (NPS PII/01/2021) • Commercialized",
+            logoResId = R.drawable.logo_telebirr
         ),
         FinancialInstitution(
             id = "mpesa",
@@ -541,7 +577,8 @@ object EthiopianInstitutionDirectory {
             secondaryColorHex = 0xFFDC2626,
             formerOrAliasNames = listOf("MPESA", "Safaricom M-PESA", "Safaricom Ethiopia"),
             operatorOrParent = "Safaricom Ethiopia PLC",
-            nbeReferenceNote = "NBE Licensed PII (NPS/PII/003/2023) • Commercialized"
+            nbeReferenceNote = "NBE Licensed PII (NPS/PII/003/2023) • Commercialized",
+            logoResId = R.drawable.logo_mpesa
         ),
         FinancialInstitution(
             id = "cbe_birr",
@@ -556,7 +593,8 @@ object EthiopianInstitutionDirectory {
             secondaryColorHex = 0xFFEAB308,
             formerOrAliasNames = listOf("CBEBirr", "CBE Birr Plus"),
             operatorOrParent = "Commercial Bank of Ethiopia",
-            nbeReferenceNote = "Bank-Led Digital Wallet • Commercialized"
+            nbeReferenceNote = "Bank-Led Digital Wallet • Commercialized",
+            logoResId = R.drawable.logo_cbe_birr
         ),
         FinancialInstitution(
             id = "kacha",
@@ -571,7 +609,8 @@ object EthiopianInstitutionDirectory {
             secondaryColorHex = 0xFFF59E0B,
             formerOrAliasNames = listOf("Kacha Digital Financial Services"),
             operatorOrParent = "Kacha Digital Financial Services S.C.",
-            nbeReferenceNote = "NBE Licensed PII (NPS/PII/002/2022) • Commercialized"
+            nbeReferenceNote = "NBE Licensed PII (NPS/PII/002/2022) • Commercialized",
+            logoResId = R.drawable.logo_kacha
         ),
         FinancialInstitution(
             id = "yaya",
@@ -586,7 +625,8 @@ object EthiopianInstitutionDirectory {
             secondaryColorHex = 0xFF06B6D4,
             formerOrAliasNames = listOf("Yaya Payment Instrument Issuer"),
             operatorOrParent = "YaYa Payment Instrument Issuer S.C.",
-            nbeReferenceNote = "NBE Licensed PII (NPS/PII/004/2023) • Commercialized"
+            nbeReferenceNote = "NBE Licensed PII (NPS/PII/004/2023) • Commercialized",
+            logoResId = R.drawable.logo_yaya
         ),
         FinancialInstitution(
             id = "awash_birr",
@@ -601,7 +641,8 @@ object EthiopianInstitutionDirectory {
             secondaryColorHex = 0xFFF97316,
             formerOrAliasNames = listOf("Awash Birr", "AwashBirr Pro"),
             operatorOrParent = "Awash Bank",
-            nbeReferenceNote = "Bank-Led Digital Wallet • Commercialized"
+            nbeReferenceNote = "Bank-Led Digital Wallet • Commercialized",
+            logoResId = R.drawable.logo_awash_birr
         ),
         FinancialInstitution(
             id = "coopay_ebirr",
@@ -616,7 +657,8 @@ object EthiopianInstitutionDirectory {
             secondaryColorHex = 0xFF10B981,
             formerOrAliasNames = listOf("E-Birr", "Ebirr", "COOPay"),
             operatorOrParent = "Cooperative Bank of Oromia",
-            nbeReferenceNote = "Bank-Led Digital Wallet • Commercialized"
+            nbeReferenceNote = "Bank-Led Digital Wallet • Commercialized",
+            logoResId = R.drawable.logo_coopay_ebirr
         ),
         FinancialInstitution(
             id = "amole",
@@ -631,7 +673,8 @@ object EthiopianInstitutionDirectory {
             secondaryColorHex = 0xFF0EA5E9,
             formerOrAliasNames = listOf("Dashen Amole"),
             operatorOrParent = "Dashen Bank",
-            nbeReferenceNote = "Bank-Led Digital Wallet • Commercialized"
+            nbeReferenceNote = "Bank-Led Digital Wallet • Commercialized",
+            logoResId = R.drawable.logo_amole
         ),
         FinancialInstitution(
             id = "apollo",
@@ -646,7 +689,9 @@ object EthiopianInstitutionDirectory {
             secondaryColorHex = 0xFF0F172A,
             formerOrAliasNames = listOf("Apollo Digital Banking", "BoA Apollo"),
             operatorOrParent = "Bank of Abyssinia",
-            nbeReferenceNote = "Bank-Led Digital Wallet • Commercialized"
+            nbeReferenceNote = "Bank-Led Digital Wallet • Commercialized",
+            logoResId = R.drawable.logo_apollo,
+            logoContainerColorHex = 0xFF0F172A
         ),
 
         // Pilot & Emerging Wallets
@@ -705,6 +750,10 @@ object EthiopianInstitutionDirectory {
     fun findByNameOrAlias(name: String): FinancialInstitution? {
         val clean = name.trim()
         if (clean.isEmpty()) return null
+        val lower = clean.lowercase()
+        if (lower in setOf("other bank", "other", "unknown", "unknown bank", "unidentified", "external", "other wallet")) {
+            return null
+        }
         return ALL_INSTITUTIONS.firstOrNull { inst ->
             inst.id.equals(clean, ignoreCase = true) ||
                 inst.officialName.equals(clean, ignoreCase = true) ||
