@@ -6,6 +6,7 @@ import com.example.data.catalog.InstitutionKind
 import com.example.data.db.AccountEntity
 import com.example.data.db.AccountStatus
 import com.example.data.db.AccountType
+import com.example.data.db.AdditionalRecordEntity
 import com.example.data.db.AppDatabase
 import com.example.data.db.BalanceSource
 import com.example.data.db.CalendarSystem
@@ -64,7 +65,8 @@ data class BackupRestoreSummary(
     val tenantsRestored: Int,
     val rentalPaymentsRestored: Int,
     val reasonHistoriesRestored: Int,
-    val categoriesRestored: Int
+    val categoriesRestored: Int,
+    val additionalRecordsRestored: Int = 0
 )
 
 class FinanceRepository(private val db: AppDatabase) {
@@ -82,6 +84,7 @@ class FinanceRepository(private val db: AppDatabase) {
     val reasonHistory: Flow<List<ReasonHistoryEntity>> = db.reasonHistoryDao().observeAll()
     val tenants: Flow<List<TenantEntity>> = db.tenantDao().observeAll()
     val rentalPayments: Flow<List<RentalPaymentEntity>> = db.rentalPaymentDao().observeAll()
+    val additionalRecords: Flow<List<AdditionalRecordEntity>> = db.additionalRecordDao().observeAll()
     val reports: Flow<List<ReportRecordEntity>> = db.reportRecordDao().observeAll()
     val preferences: Flow<UserPreferenceEntity> = db.userPreferenceDao().observe().map {
         it ?: UserPreferenceEntity()
@@ -275,6 +278,7 @@ class FinanceRepository(private val db: AppDatabase) {
      */
     suspend fun deleteAccountKeepingTransactions(accountId: Long) = withContext(Dispatchers.IO) {
         db.transactionDao().unlinkAccountFromTransactions(accountId)
+        db.additionalRecordDao().unlinkAccount(accountId)
         db.accountDao().deleteById(accountId)
     }
 
@@ -383,7 +387,7 @@ class FinanceRepository(private val db: AppDatabase) {
         val info = EthiopianInstitutionDirectory.findById(cleanInstId)
         val isWallet = info?.kind == InstitutionKind.WALLET
         val label = when {
-            isWallet -> "${info?.shortName ?: bankName} Wallet"
+            isWallet -> "${info.shortName} Wallet"
             maskLast4 != null -> "Account ••••$maskLast4"
             else -> "Primary Account"
         }
@@ -1012,6 +1016,7 @@ class FinanceRepository(private val db: AppDatabase) {
 
     suspend fun deleteTransaction(id: Long) = withContext(Dispatchers.IO) {
         val existing = db.transactionDao().getById(id)
+        db.additionalRecordDao().unlinkTransaction(id)
         db.transactionDao().deleteById(id)
         if (existing?.linkedTransferId != null) {
             db.transactionDao().setInternalTransferLink(existing.linkedTransferId, false, null)
@@ -1405,6 +1410,40 @@ class FinanceRepository(private val db: AppDatabase) {
     suspend fun getAllRentalPaymentsOnce(): List<RentalPaymentEntity> =
         withContext(Dispatchers.IO) { db.rentalPaymentDao().getAllOnce() }
 
+    // ---- Additional Structured Records ----
+
+    suspend fun getAllAdditionalRecordsOnce(): List<AdditionalRecordEntity> =
+        withContext(Dispatchers.IO) { db.additionalRecordDao().getAllOnce() }
+
+    suspend fun saveAdditionalRecord(record: AdditionalRecordEntity): Long = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val normalizedReasons = AdditionalRecordEntity.encodeReasons(record.reasonsList)
+        val primaryCat = record.primaryCategory.trim().ifBlank {
+            AdditionalRecordEntity.decodeReasons(normalizedReasons).firstOrNull().orEmpty()
+        }
+        val clean = record.copy(
+            reasonsEncoded = normalizedReasons,
+            primaryCategory = primaryCat,
+            counterpartyName = record.counterpartyName.trim(),
+            institutionId = record.institutionId.trim(),
+            institutionName = record.institutionName.trim(),
+            currency = record.currency.trim().uppercase(Locale.US).ifBlank { "ETB" },
+            notes = record.notes.trim(),
+            updatedAt = now,
+            createdAt = if (record.id == 0L) now else record.createdAt
+        )
+        if (clean.id == 0L) {
+            db.additionalRecordDao().insert(clean)
+        } else {
+            db.additionalRecordDao().update(clean)
+            clean.id
+        }
+    }
+
+    suspend fun deleteAdditionalRecord(id: Long) = withContext(Dispatchers.IO) {
+        db.additionalRecordDao().deleteById(id)
+    }
+
     // ---- Local JSON Backup & Restore ----
 
     suspend fun exportBackupJson(): String = withContext(Dispatchers.IO) {
@@ -1565,6 +1604,30 @@ class FinanceRepository(private val db: AppDatabase) {
             }
         })
 
+        root.put("additionalRecords", JSONArray().apply {
+            db.additionalRecordDao().getAllOnce().forEach { r ->
+                put(JSONObject().apply {
+                    put("recordType", r.recordType)
+                    put("reasonsEncoded", r.reasonsEncoded)
+                    put("primaryCategory", r.primaryCategory)
+                    put("counterpartyName", r.counterpartyName)
+                    put("amount", r.amount)
+                    put("currency", r.currency)
+                    put("calendarSystem", r.calendarSystem)
+                    put("periodYear", r.periodYear)
+                    put("periodMonth", r.periodMonth)
+                    put("transactionDateMillis", r.transactionDateMillis)
+                    put("institutionId", r.institutionId)
+                    put("institutionName", r.institutionName)
+                    if (r.accountId != null) put("accountId", r.accountId)
+                    if (r.linkedTransactionId != null) put("linkedTransactionId", r.linkedTransactionId)
+                    put("notes", r.notes)
+                    put("createdAt", r.createdAt)
+                    put("updatedAt", r.updatedAt)
+                })
+            }
+        })
+
         root.toString(2)
     }
 
@@ -1572,6 +1635,7 @@ class FinanceRepository(private val db: AppDatabase) {
         withContext(Dispatchers.IO) {
             val root = JSONObject(json)
             if (replaceExisting) {
+                db.additionalRecordDao().deleteAll()
                 db.rentalPaymentDao().deleteAll()
                 db.tenantDao().deleteAll()
                 db.reasonHistoryDao().deleteAll()
@@ -1799,6 +1863,41 @@ class FinanceRepository(private val db: AppDatabase) {
                 }
             }
 
+            var addRecCount = 0
+            root.optJSONArray("additionalRecords")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val amt = o.optDouble("amount", 0.0)
+                    if (amt <= 0.0 || amt.isNaN() || amt.isInfinite()) continue
+                    val oldAccId = if (o.has("accountId") && !o.isNull("accountId")) o.optLong("accountId") else null
+                    val mappedAccId = oldAccId?.let { accountIdRemap[it] }
+                    val rawLinkedTxId = if (o.has("linkedTransactionId") && !o.isNull("linkedTransactionId")) o.optLong("linkedTransactionId") else null
+                    val validLinkedTxId = rawLinkedTxId?.takeIf { db.transactionDao().getById(it) != null }
+                    saveAdditionalRecord(
+                        AdditionalRecordEntity(
+                            recordType = o.optString("recordType", TransactionType.INCOME),
+                            reasonsEncoded = o.optString("reasonsEncoded", ""),
+                            primaryCategory = o.optString("primaryCategory", ""),
+                            counterpartyName = o.optString("counterpartyName", ""),
+                            amount = amt,
+                            currency = o.optString("currency", "ETB"),
+                            calendarSystem = o.optString("calendarSystem", CalendarSystem.ETHIOPIAN),
+                            periodYear = o.optInt("periodYear", 2019),
+                            periodMonth = o.optInt("periodMonth", 1),
+                            transactionDateMillis = o.optLong("transactionDateMillis", System.currentTimeMillis()),
+                            institutionId = o.optString("institutionId", ""),
+                            institutionName = o.optString("institutionName", ""),
+                            accountId = mappedAccId,
+                            linkedTransactionId = validLinkedTxId,
+                            notes = o.optString("notes", ""),
+                            createdAt = o.optLong("createdAt", System.currentTimeMillis()),
+                            updatedAt = o.optLong("updatedAt", System.currentTimeMillis())
+                        )
+                    )
+                    addRecCount++
+                }
+            }
+
             syncAuthoritativeCbeBalanceFromDatabase(clearIfNone = replaceExisting)
 
             BackupRestoreSummary(
@@ -1806,7 +1905,8 @@ class FinanceRepository(private val db: AppDatabase) {
                 tenantsRestored = tenantCount,
                 rentalPaymentsRestored = rpCount,
                 reasonHistoriesRestored = rhCount,
-                categoriesRestored = catCount
+                categoriesRestored = catCount,
+                additionalRecordsRestored = addRecCount
             )
         }
 

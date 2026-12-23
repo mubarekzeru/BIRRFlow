@@ -20,9 +20,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         TenantEntity::class,
         RentalPaymentEntity::class,
         ReportRecordEntity::class,
-        UserPreferenceEntity::class
+        UserPreferenceEntity::class,
+        AdditionalRecordEntity::class
     ],
-    version = 6,
+    version = 7,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -38,6 +39,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun rentalPaymentDao(): RentalPaymentDao
     abstract fun reportRecordDao(): ReportRecordDao
     abstract fun userPreferenceDao(): UserPreferenceDao
+    abstract fun additionalRecordDao(): AdditionalRecordDao
 
     companion object {
         private const val DB_NAME = "cbe_money_tracker.db"
@@ -235,12 +237,47 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `additional_records` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `recordType` TEXT NOT NULL,
+                        `reasonsEncoded` TEXT NOT NULL,
+                        `primaryCategory` TEXT NOT NULL,
+                        `counterpartyName` TEXT NOT NULL,
+                        `amount` REAL NOT NULL,
+                        `currency` TEXT NOT NULL,
+                        `calendarSystem` TEXT NOT NULL,
+                        `periodYear` INTEGER NOT NULL,
+                        `periodMonth` INTEGER NOT NULL,
+                        `transactionDateMillis` INTEGER NOT NULL,
+                        `institutionId` TEXT NOT NULL,
+                        `institutionName` TEXT NOT NULL,
+                        `accountId` INTEGER DEFAULT NULL,
+                        `linkedTransactionId` INTEGER DEFAULT NULL,
+                        `notes` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_additional_records_recordType` ON `additional_records` (`recordType`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_additional_records_transactionDateMillis` ON `additional_records` (`transactionDateMillis`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_additional_records_accountId` ON `additional_records` (`accountId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_additional_records_linkedTransactionId` ON `additional_records` (`linkedTransactionId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_additional_records_calendarSystem_periodYear_periodMonth` ON `additional_records` (`calendarSystem`, `periodYear`, `periodMonth`)")
+            }
+        }
+
         val ALL_MIGRATIONS: Array<Migration> = arrayOf(
             MIGRATION_1_2,
             MIGRATION_2_3,
             MIGRATION_3_4,
             MIGRATION_4_5,
-            MIGRATION_5_6
+            MIGRATION_5_6,
+            MIGRATION_6_7
         )
 
         fun getInstance(context: Context): AppDatabase {

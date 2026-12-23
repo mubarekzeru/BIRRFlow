@@ -68,15 +68,21 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
 import com.example.calendar.EthiopianCalendar
 import com.example.data.db.AccountEntity
+import com.example.data.db.AdditionalRecordEntity
 import com.example.data.db.CalendarSystem
+import com.example.data.db.ExpenseCategoryEntity
+import com.example.data.db.IncomeCategoryEntity
 import com.example.data.db.ReportRecordEntity
 import com.example.data.db.ReportType
+import com.example.data.db.TransactionEntity
 import com.example.data.db.TransactionType
 import com.example.data.db.UserPreferenceEntity
 import com.example.domain.AnalyticsPeriod
 import com.example.excel.ExcelReportSnapshot
 import com.example.excel.ExportTypeFilter
 import com.example.excel.WorkbookImportPreview
+import com.example.ui.components.AdditionalRecordsPreviewTable
+import com.example.ui.components.AdditionalRecordsSection
 import com.example.ui.components.BadgePill
 import com.example.ui.components.EmptyStateCard
 import com.example.ui.components.InstitutionLogo
@@ -105,10 +111,16 @@ private val ReportScopeOptions = listOf(
 fun ReportsAndExportScreen(
     reports: List<ReportRecordEntity>,
     accounts: List<AccountEntity> = emptyList(),
+    additionalRecords: List<AdditionalRecordEntity> = emptyList(),
+    transactions: List<TransactionEntity> = emptyList(),
+    incomeCategories: List<IncomeCategoryEntity> = emptyList(),
+    expenseCategories: List<ExpenseCategoryEntity> = emptyList(),
     preferences: UserPreferenceEntity,
     excelPreview: ExcelReportSnapshot? = null,
     importPreview: WorkbookImportPreview?,
     isBusy: Boolean,
+    onSaveAdditionalRecord: (AdditionalRecordEntity) -> Unit = {},
+    onDeleteAdditionalRecord: (Long) -> Unit = {},
     onPreviewReport: (
         reportType: String,
         period: AnalyticsPeriod,
@@ -211,20 +223,39 @@ fun ReportsAndExportScreen(
     ) {
         item {
             Column {
-                Text("Reports & Excel Hub", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                Text("Reports & Excel Export", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                 Text(
-                    "Preview your exact financial statement before downloading a 6-worksheet offline .xlsx workbook",
+                    "Manage additional records, preview statements & export offline .xlsx workbooks",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }
 
+        // Additional Structured Records Management (Prominent "Add New" Action)
+        item {
+            AdditionalRecordsSection(
+                records = additionalRecords,
+                currencyCode = preferences.currencyCode,
+                defaultCalendarSystem = preferences.calendarSystem,
+                accounts = accounts,
+                transactions = transactions,
+                incomeCategories = incomeCategories,
+                expenseCategories = expenseCategories,
+                onSaveRecord = onSaveAdditionalRecord,
+                onDeleteRecord = onDeleteAdditionalRecord
+            )
+        }
+
         // Excel Export Builder Card (Preview FIRST, never auto-download)
         item {
             SectionCard(
                 title = "Export Financial Statement (.xlsx)",
-                subtitle = "Financial Summary • All Transactions • Income • Expenses • Internal Transfers • Account Balances"
+                subtitle = if (additionalRecords.isNotEmpty()) {
+                    "Includes Additional Records worksheet automatically"
+                } else {
+                    "Summary • Transactions • Income • Expenses • Transfers • Accounts"
+                }
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("Report Scope", style = MaterialTheme.typography.labelLarge)
@@ -662,30 +693,196 @@ private fun ExcelExportPreviewDialog(
                                     modifier = Modifier.weight(1f).testTag("preview_tx_count")
                                 )
                             }
+                            if (snapshot.additionalRecords.isNotEmpty()) {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                                ) {
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth().padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        Text(
+                                            "Ledger vs. Additional Records Breakdown",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Text(
+                                            "Income: ${formatCurrency(snapshot.ledgerTotalIncome, snapshot.currencyCode)} ledger + ${formatCurrency(snapshot.additionalIncomeTotal, snapshot.currencyCode)} unlinked additional",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Text(
+                                            "Expenses: ${formatCurrency(snapshot.ledgerTotalExpenses, snapshot.currencyCode)} ledger + ${formatCurrency(snapshot.additionalExpenseTotal, snapshot.currencyCode)} unlinked additional",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        if (snapshot.linkedAdditionalCount > 0) {
+                                            Text(
+                                                "${snapshot.linkedAdditionalCount} linked record(s) excluded from totals (no double-count)",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = AmberPending
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
 
-                    // Included Worksheets Pill Strip
-                    if (snapshot.reportType == ReportType.COMPLETE) {
+                    // Selected Categories Strip
+                    if (snapshot.selectedCategoryLabels.isNotEmpty()) {
                         item {
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text(
-                                    "6 Included Excel Worksheets",
+                                    "Categories in Report (${snapshot.selectedCategoryLabels.size})",
                                     style = MaterialTheme.typography.labelLarge,
                                     fontWeight = FontWeight.SemiBold
                                 )
                                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    items(
-                                        listOf(
-                                            "Financial Summary",
-                                            "All Transactions",
-                                            "Income",
-                                            "Expenses",
-                                            "Internal Transfers",
-                                            "Account Balances"
-                                        )
-                                    ) { sheetName ->
-                                        BadgePill(sheetName, ElectricBlueBright)
+                                    items(snapshot.selectedCategoryLabels) { cat ->
+                                        BadgePill(cat, EmeraldIncome)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Included Worksheets Pill Strip (dynamic)
+                    val includedSheets = buildList {
+                        when (snapshot.reportType) {
+                            ReportType.INCOME_ONLY -> {
+                                add("Income"); add("Income Analytics")
+                            }
+                            ReportType.EXPENSES_ONLY -> {
+                                add("Expenses"); add("Expense Analytics")
+                            }
+                            ReportType.RENTAL_ONLY -> {
+                                add("Rental Management")
+                            }
+                            ReportType.ANALYTICS_ONLY -> {
+                                add("Financial Summary"); add("Expense Analytics")
+                                add("Income Analytics"); add("Annual Summary")
+                            }
+                            else -> {
+                                add("Financial Summary"); add("All Transactions")
+                                add("Income"); add("Expenses")
+                                add("Internal Transfers"); add("Account Balances")
+                            }
+                        }
+                        if (snapshot.additionalRecords.isNotEmpty() || snapshot.includeAdditionalRecordsSheet) {
+                            add("Additional Records")
+                        }
+                    }
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                "${includedSheets.size} Included Excel Worksheets",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                items(includedSheets) { sheetName ->
+                                    BadgePill(sheetName, ElectricBlueBright)
+                                }
+                            }
+                        }
+                    }
+
+                    // Additional Records Table Preview (Exact 10 columns matching Excel)
+                    if (snapshot.additionalRecords.isNotEmpty()) {
+                        item {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    "Additional Records (${snapshot.additionalRecords.size}) — scroll horizontally",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                AdditionalRecordsPreviewTable(
+                                    records = snapshot.additionalRecords,
+                                    calendarSystem = snapshot.calendarSystem,
+                                    currencyCode = snapshot.currencyCode
+                                )
+                            }
+                        }
+                    }
+
+                    // Rental Income Details Preview
+                    val rentalAdditional = snapshot.additionalRecords.filter { it.isRentalRelated }
+                    if (snapshot.rentalPreviewRows.isNotEmpty() || rentalAdditional.isNotEmpty()) {
+                        item {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    "Rental Income Details",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                                ) {
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth().padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        snapshot.rentalPreviewRows.take(15).forEach { r ->
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = listOf(r.tenantName, r.unitLabel).filter { it.isNotBlank() }.joinToString(" • "),
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                    Text(
+                                                        text = "${r.periodLabel} • ${r.status}",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                                Text(
+                                                    text = "${formatCurrency(r.paidAmount, snapshot.currencyCode)} / ${formatCurrency(r.expectedAmount, snapshot.currencyCode)}",
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                                                    color = EmeraldIncome,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            }
+                                        }
+                                        rentalAdditional.forEach { rec ->
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = rec.counterpartyName.ifBlank { "Rental Entry" },
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                    Text(
+                                                        text = "${rec.displayReasons} • ${rec.displayBankOrWallet}",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                                Text(
+                                                    text = formatCurrency(rec.amount, rec.currency),
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                                                    color = EmeraldIncome,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }

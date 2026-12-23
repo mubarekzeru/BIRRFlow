@@ -95,9 +95,9 @@ fun MoreHubScreen(
     ) {
         item {
             Column {
-                Text("BirrFlow Hub", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                Text("More", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                 Text(
-                    "Ethiopian Personal Finance Manager • All Modules",
+                    "Accounts, tracking, categories, reports & settings",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -105,11 +105,14 @@ fun MoreHubScreen(
         }
 
         item {
+            HubSectionHeader("Tracking")
+        }
+        item {
             HubNavCard(
                 icon = Icons.Rounded.CheckCircle,
                 accent = AmberPending,
-                title = "Pending Transaction Reasons",
-                subtitle = "Review uncategorized incoming & outgoing transactions one at a time or in batches",
+                title = "Pending Reasons",
+                subtitle = "Review or skip uncategorized transactions",
                 badge = if (pendingExpenseCount > 0) "$pendingExpenseCount pending" else "All done",
                 onClick = { onNavigate("pending_reasons") }
             )
@@ -118,8 +121,8 @@ fun MoreHubScreen(
             HubNavCard(
                 icon = Icons.Rounded.AccountBalance,
                 accent = ElectricBlueBright,
-                title = "My Discovered Banks & Wallets",
-                subtitle = "View accounts automatically detected from your device SMS",
+                title = "Banks & Wallets",
+                subtitle = "Manage discovered bank and wallet accounts",
                 badge = if (accountCount > 0) "$accountCount active" else null,
                 onClick = { onNavigate("accounts") }
             )
@@ -128,17 +131,21 @@ fun MoreHubScreen(
             HubNavCard(
                 icon = Icons.Rounded.Sms,
                 accent = ElectricBlueBright,
-                title = "Bank & Wallet SMS Auto-Tracking",
-                subtitle = "Local SMS sync for discovered Ethiopian banks and digital wallets",
+                title = "SMS Auto-Tracking",
+                subtitle = "Sync local Ethiopian bank & wallet SMS alerts",
                 onClick = { onNavigate("sms_hub") }
             )
+        }
+
+        item {
+            HubSectionHeader("Management")
         }
         item {
             HubNavCard(
                 icon = Icons.Rounded.HomeWork,
                 accent = EmeraldIncome,
                 title = "Rental Management • የቤት ኪራይ",
-                subtitle = "Track tenants, Ethiopian calendar rent cycles & paid/overdue status",
+                subtitle = "Tenants, rent cycles & overdue status",
                 onClick = { onNavigate("rentals") }
             )
         }
@@ -146,8 +153,8 @@ fun MoreHubScreen(
             HubNavCard(
                 icon = Icons.Rounded.ArrowDownward,
                 accent = EmeraldIncome,
-                title = "Income Management • ገቢ",
-                subtitle = "Filter income across accounts and assign income categories",
+                title = "Income • ገቢ",
+                subtitle = "Filter income across accounts and categories",
                 onClick = { onNavigate("income") }
             )
         }
@@ -155,8 +162,8 @@ fun MoreHubScreen(
             HubNavCard(
                 icon = Icons.Rounded.ArrowUpward,
                 accent = CoralExpense,
-                title = "Expenses Management • ወጪ",
-                subtitle = "Review outgoing transfers, confirm pending reasons & categories",
+                title = "Expenses • ወጪ",
+                subtitle = "Review outgoing transfers and categories",
                 onClick = { onNavigate("expenses") }
             )
         }
@@ -164,8 +171,8 @@ fun MoreHubScreen(
             HubNavCard(
                 icon = Icons.Rounded.People,
                 accent = ElectricBlueBright,
-                title = "Recipients & Smart Reason Memory",
-                subtitle = "Manage contacts and edit learned expense suggestions",
+                title = "Recipients & Reason Memory",
+                subtitle = "Contacts and learned categorization suggestions",
                 onClick = { onNavigate("recipients") }
             )
         }
@@ -173,8 +180,8 @@ fun MoreHubScreen(
             HubNavCard(
                 icon = Icons.Rounded.Category,
                 accent = AmberPending,
-                title = "Expense Categories & Subcategories",
-                subtitle = "Customize expense categories and subcategories",
+                title = "Expense Categories",
+                subtitle = "Customize categories and subcategories",
                 onClick = { onNavigate("expense_categories") }
             )
         }
@@ -183,16 +190,20 @@ fun MoreHubScreen(
                 icon = Icons.Rounded.AccountBalanceWallet,
                 accent = EmeraldIncome,
                 title = "Income Categories",
-                subtitle = "Manage income streams & add custom sources",
+                subtitle = "Manage income streams and custom sources",
                 onClick = { onNavigate("income_categories") }
             )
+        }
+
+        item {
+            HubSectionHeader("Reports & System")
         }
         item {
             HubNavCard(
                 icon = Icons.Rounded.Description,
                 accent = ElectricBlueBright,
-                title = "Reports, Excel Export & Workbook Import",
-                subtitle = "Export styled multi-account .xlsx reports & import existing workbooks",
+                title = "Reports & Excel Export",
+                subtitle = "Additional records, preview & .xlsx export/import",
                 onClick = { onNavigate("reports") }
             )
         }
@@ -200,14 +211,25 @@ fun MoreHubScreen(
             HubNavCard(
                 icon = Icons.Rounded.Settings,
                 accent = MaterialTheme.colorScheme.primary,
-                title = "Settings, Theme & Local Backup",
-                subtitle = "Light/Dark/System theme, Ethiopian/Gregorian calendar, currency & JSON backup",
+                title = "Settings & Backup",
+                subtitle = "Theme, calendar, currency & JSON backup",
                 onClick = { onNavigate("settings") }
             )
         }
 
         item { Spacer(modifier = Modifier.height(72.dp)) }
     }
+}
+
+@Composable
+private fun HubSectionHeader(title: String) {
+    Text(
+        text = title,
+        style = MaterialTheme.typography.labelLarge,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.padding(top = 6.dp, start = 4.dp)
+    )
 }
 
 @Composable

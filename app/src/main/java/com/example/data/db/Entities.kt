@@ -485,3 +485,95 @@ data class UserPreferenceEntity(
     val hasCompletedReasonOnboarding: Boolean = false,
     val askTransactionReasonEnabled: Boolean = true
 )
+
+// 12. Additional Structured Records (for Statements & Excel Export)
+@Entity(
+    tableName = "additional_records",
+    indices = [
+        Index(value = ["recordType"]),
+        Index(value = ["transactionDateMillis"]),
+        Index(value = ["accountId"]),
+        Index(value = ["linkedTransactionId"]),
+        Index(value = ["calendarSystem", "periodYear", "periodMonth"])
+    ]
+)
+data class AdditionalRecordEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val recordType: String = TransactionType.INCOME, // INCOME or EXPENSE
+    val reasonsEncoded: String = "", // Multi-reason storage encoded with REASON_SEPARATOR
+    val primaryCategory: String = "",
+    val counterpartyName: String = "",
+    val amount: Double = 0.0,
+    val currency: String = "ETB",
+    val calendarSystem: String = CalendarSystem.ETHIOPIAN, // ETHIOPIAN or GREGORIAN
+    val periodYear: Int = 2019,
+    val periodMonth: Int = 1, // 1..13 (Ethiopian) or 1..12 (Gregorian)
+    val transactionDateMillis: Long = System.currentTimeMillis(),
+    val institutionId: String = "",
+    val institutionName: String = "",
+    val accountId: Long? = null,
+    val linkedTransactionId: Long? = null, // When set, existing transaction is the financial source (no double-counting)
+    val notes: String = "",
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+) {
+    val reasonsList: List<String>
+        get() = decodeReasons(reasonsEncoded)
+
+    val displayReasons: String
+        get() {
+            val list = reasonsList
+            return when {
+                list.isNotEmpty() -> list.joinToString(", ")
+                primaryCategory.isNotBlank() -> primaryCategory
+                else -> if (recordType == TransactionType.INCOME) "Other Income" else "Other Expenses"
+            }
+        }
+
+    val isLinkedToTransaction: Boolean
+        get() = linkedTransactionId != null && linkedTransactionId > 0L
+
+    val isRentalRelated: Boolean
+        get() {
+            val lower = displayReasons.lowercase()
+            return lower.contains("rental") ||
+                lower.contains("rent") ||
+                lower.contains(DefaultFinanceCatalog.RENTAL_INCOME_CATEGORY) ||
+                primaryCategory == DefaultFinanceCatalog.RENTAL_INCOME_CATEGORY
+        }
+
+    val displayBankOrWallet: String
+        get() = institutionName.trim().ifEmpty { "Not specified" }
+
+    companion object {
+        const val REASON_SEPARATOR = " || "
+
+        val SUGGESTED_INCOME_REASONS = listOf(
+            "Rental Income (${DefaultFinanceCatalog.RENTAL_INCOME_CATEGORY})",
+            "Business Income",
+            "Salary (${DefaultFinanceCatalog.SALARY_INCOME_CATEGORY})",
+            "Other Income"
+        )
+
+        val SUGGESTED_EXPENSE_REASONS = listOf(
+            "Food Expenses (${DefaultFinanceCatalog.MERGED_FOOD_CATEGORY})",
+            "Transportation",
+            "House Expenses",
+            "Other Expenses"
+        )
+
+        fun encodeReasons(reasons: List<String>): String =
+            reasons.map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinctBy { it.lowercase() }
+                .joinToString(REASON_SEPARATOR)
+
+        fun decodeReasons(encoded: String): List<String> =
+            if (encoded.isBlank()) emptyList()
+            else encoded.split(REASON_SEPARATOR)
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinctBy { it.lowercase() }
+    }
+}
+

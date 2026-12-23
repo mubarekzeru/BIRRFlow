@@ -490,3 +490,34 @@ interface AccountDao {
     suspend fun deleteAll()
 }
 
+@Dao
+interface AdditionalRecordDao {
+    @Query("SELECT * FROM additional_records ORDER BY transactionDateMillis DESC, id DESC")
+    fun observeAll(): Flow<List<AdditionalRecordEntity>>
+
+    @Query("SELECT * FROM additional_records ORDER BY transactionDateMillis DESC, id DESC")
+    suspend fun getAllOnce(): List<AdditionalRecordEntity>
+
+    @Query("SELECT * FROM additional_records WHERE id = :id LIMIT 1")
+    suspend fun getById(id: Long): AdditionalRecordEntity?
+
+    @Query("UPDATE additional_records SET accountId = NULL WHERE accountId = :accountId")
+    suspend fun unlinkAccount(accountId: Long)
+
+    @Query("UPDATE additional_records SET linkedTransactionId = NULL WHERE linkedTransactionId = :transactionId")
+    suspend fun unlinkTransaction(transactionId: Long)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(entity: AdditionalRecordEntity): Long
+
+    @Update
+    suspend fun update(entity: AdditionalRecordEntity)
+
+    @Query("DELETE FROM additional_records WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM additional_records")
+    suspend fun deleteAll()
+}
+
+

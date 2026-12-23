@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.CbeMoneyTrackerApp
 import com.example.data.catalog.EthiopianInstitutionDirectory
 import com.example.data.db.AccountEntity
+import com.example.data.db.AdditionalRecordEntity
 import com.example.data.db.CalendarSystem
 import com.example.data.db.ExpenseCategoryEntity
 import com.example.data.db.ExpenseSubcategoryEntity
@@ -103,6 +104,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val rentalPayments: StateFlow<List<RentalPaymentEntity>> = repository.rentalPayments
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val additionalRecords: StateFlow<List<AdditionalRecordEntity>> = repository.additionalRecords
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val reports: StateFlow<List<ReportRecordEntity>> = repository.reports
@@ -668,6 +672,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _statusBanner.value = "Rent payment deleted"
     }
 
+    // ---- Additional Structured Records (Reports & Excel Export) ----
+
+    fun saveAdditionalRecord(record: AdditionalRecordEntity) = viewModelScope.launch {
+        if (record.amount <= 0.0 || record.amount.isNaN() || record.amount.isInfinite()) {
+            _statusBanner.value = "Enter a valid positive amount"
+            return@launch
+        }
+        val id = repository.saveAdditionalRecord(record)
+        val verb = if (record.id == 0L) "Added" else "Updated"
+        val linkNote = if (record.isLinkedToTransaction) " (linked — no double-count)" else ""
+        _statusBanner.value = "$verb record #AR-$id$linkNote"
+    }
+
+    fun deleteAdditionalRecord(id: Long) = viewModelScope.launch {
+        repository.deleteAdditionalRecord(id)
+        _statusBanner.value = "Additional record deleted"
+    }
+
     // ---- Excel Preview & Confirmed Export ----
 
     fun buildExcelPreview(
@@ -684,6 +706,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val allTx = repository.getAllTransactionsOnce()
                 val allAccounts = repository.getAllAccountsOnce()
+                val allAdditional = repository.getAllAdditionalRecordsOnce()
+                val allTenants = repository.getAllTenantsOnce()
+                val allRentals = repository.getAllRentalPaymentsOnce()
                 val prefs = repository.getPreferencesOnce()
                 val authoritativeCbeBalance = FinanceRepository.resolveAuthoritativeCbeBalance(prefs, allTx)
                 val snapshot = withContext(Dispatchers.Default) {
@@ -698,7 +723,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         currencyCode = prefs.currencyCode,
                         bankFilterAccountId = bankFilterAccountId,
                         typeFilter = typeFilter,
-                        latestCbeBalance = authoritativeCbeBalance
+                        latestCbeBalance = authoritativeCbeBalance,
+                        additionalRecords = allAdditional,
+                        tenants = allTenants,
+                        rentalPayments = allRentals
                     )
                 }
                 _excelPreviewSnapshot.value = snapshot
@@ -778,6 +806,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val allTx = repository.getAllTransactionsOnce()
                 val allAccounts = repository.getAllAccountsOnce()
+                val allAdditional = repository.getAllAdditionalRecordsOnce()
+                val allTenants = repository.getAllTenantsOnce()
+                val allRentals = repository.getAllRentalPaymentsOnce()
                 val prefs = repository.getPreferencesOnce()
                 val authoritativeCbeBalance = FinanceRepository.resolveAuthoritativeCbeBalance(prefs, allTx)
                 val snapshot = ExcelReportBuilder.buildSnapshot(
@@ -791,7 +822,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     currencyCode = prefs.currencyCode,
                     bankFilterAccountId = bankFilterAccountId,
                     typeFilter = typeFilter,
-                    latestCbeBalance = authoritativeCbeBalance
+                    latestCbeBalance = authoritativeCbeBalance,
+                    additionalRecords = allAdditional,
+                    tenants = allTenants,
+                    rentalPayments = allRentals
                 )
                 exportConfirmedPreview(snapshot, onGenerated)
             } catch (e: Exception) {

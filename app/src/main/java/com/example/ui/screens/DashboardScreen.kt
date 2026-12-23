@@ -57,7 +57,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -189,7 +188,7 @@ fun DashboardScreen(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "Ethiopian Personal Finance • $todayHeader",
+                        text = todayHeader,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -304,17 +303,14 @@ fun DashboardScreen(
         item {
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(22.dp),
-                shadowElevation = 4.dp
+                shape = RoundedCornerShape(20.dp),
+                color = Navy950,
+                border = BorderStroke(1.dp, Navy800),
+                shadowElevation = 0.dp
             ) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(
-                            Brush.linearGradient(
-                                colors = listOf(Navy950, Navy800, Color(0xFF153B75))
-                            )
-                        )
                         .padding(20.dp)
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -408,15 +404,15 @@ fun DashboardScreen(
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Column {
                                         Text(
-                                            text = "Consolidated Net Cash Flow",
+                                            text = "Net Cash Flow",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = Color(0xFFBFDBFE)
                                         )
                                         Text(
                                             text = if (portfolio.internalTransferCount > 0) {
-                                                "${portfolio.internalTransferCount} internal transfer(s) excluded from totals"
+                                                "${portfolio.internalTransferCount} internal transfer(s) excluded"
                                             } else {
-                                                "External Income − Expenses (separate from bank balances)"
+                                                "External income minus expenses"
                                             },
                                             style = MaterialTheme.typography.labelSmall,
                                             color = Color(0xFF94A3B8)

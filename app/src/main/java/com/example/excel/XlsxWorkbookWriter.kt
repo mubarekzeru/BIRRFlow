@@ -2,6 +2,7 @@ package com.example.excel
 
 import com.example.calendar.EthiopianCalendar
 import com.example.data.db.AccountEntity
+import com.example.data.db.AdditionalRecordEntity
 import com.example.data.db.CalendarSystem
 import com.example.data.db.DefaultFinanceCatalog
 import com.example.data.db.RentalPaymentEntity
@@ -160,6 +161,10 @@ object XlsxWorkbookWriter {
             else -> addCompleteSixSheets()
         }
 
+        if (snapshot.additionalRecords.isNotEmpty() || snapshot.includeAdditionalRecordsSheet) {
+            sheets += buildAdditionalRecordsSheet(snapshot.additionalRecords, useEth)
+        }
+
         writeXlsxArchive(outputStream, sheets)
         return ExportResult(
             sheetCount = sheets.size,
@@ -257,6 +262,40 @@ object XlsxWorkbookWriter {
                 CellVal.Text("Own-account transfers excluded from Income/Expenses")
             )
         )
+
+        if (snapshot.additionalRecords.isNotEmpty()) {
+            rows += listOf(CellVal.Text("", STYLE_DEFAULT), CellVal.Text("", STYLE_DEFAULT), CellVal.Text("", STYLE_DEFAULT))
+            rows += listOf(
+                CellVal.Text("Ledger vs. Additional Records Breakdown", STYLE_SECTION_TITLE),
+                CellVal.Text("Amount (ETB)", STYLE_SECTION_TITLE),
+                CellVal.Text("Anti-Double-Count Note", STYLE_SECTION_TITLE)
+            )
+            rows += listOf(
+                CellVal.Text("Ledger External Income"),
+                CellVal.Number(snapshot.ledgerTotalIncome, STYLE_CURRENCY),
+                CellVal.Text("${snapshot.incomeCount} ledger income transaction(s)")
+            )
+            rows += listOf(
+                CellVal.Text("Additional Income (Unlinked)", STYLE_ZEBRA_TEXT),
+                CellVal.Number(snapshot.additionalIncomeTotal, STYLE_ZEBRA_CURRENCY),
+                CellVal.Text("Added to Total Income (excludes linked records)", STYLE_ZEBRA_TEXT)
+            )
+            rows += listOf(
+                CellVal.Text("Ledger External Expenses"),
+                CellVal.Number(snapshot.ledgerTotalExpenses, STYLE_CURRENCY),
+                CellVal.Text("${snapshot.expenseCount} ledger expense transaction(s)")
+            )
+            rows += listOf(
+                CellVal.Text("Additional Expenses (Unlinked)", STYLE_ZEBRA_TEXT),
+                CellVal.Number(snapshot.additionalExpenseTotal, STYLE_ZEBRA_CURRENCY),
+                CellVal.Text("Added to Total Expenses (excludes linked records)", STYLE_ZEBRA_TEXT)
+            )
+            rows += listOf(
+                CellVal.Text("Additional Records Logged"),
+                CellVal.Number(snapshot.additionalRecords.size.toDouble(), STYLE_INTEGER),
+                CellVal.Text("${snapshot.linkedAdditionalCount} linked to existing tx (never double-counted)")
+            )
+        }
 
         if (snapshot.accountBreakdowns.isNotEmpty()) {
             rows += listOf(CellVal.Text("", STYLE_DEFAULT), CellVal.Text("", STYLE_DEFAULT), CellVal.Text("", STYLE_DEFAULT))
@@ -570,6 +609,162 @@ object XlsxWorkbookWriter {
             freezeHeaderRow = true,
             autoFilterColCount = 13
         )
+    }
+
+    // ---- Sheet 7: Additional Records (exact 10 columns matching preview) ----
+    private fun buildAdditionalRecordsSheet(
+        records: List<AdditionalRecordEntity>,
+        useEth: Boolean
+    ): SheetSpec {
+        val rows = mutableListOf<List<CellVal>>()
+        rows += headerRow(
+            "Record ID",
+            "Transaction Type",
+            "Category / Reason",
+            "Payer / Recipient",
+            "Month",
+            "Year",
+            "Transaction Date",
+            "Amount",
+            "Bank / Wallet",
+            "Notes"
+        )
+        val sorted = records.sortedByDescending { it.transactionDateMillis }
+        sorted.forEachIndexed { idx, rec ->
+            val z = idx % 2 == 1
+            val txtS = if (z) STYLE_ZEBRA_TEXT else STYLE_DEFAULT
+            val dtS = if (z) STYLE_ZEBRA_DATE else STYLE_DATE
+            val curS = if (z) STYLE_ZEBRA_CURRENCY else STYLE_CURRENCY
+            val typeLabel = if (rec.recordType == TransactionType.INCOME) "Income" else "Expense"
+            val monthLabel = formatAdditionalRecordMonth(rec, useEth)
+            val yearVal = if (rec.periodYear > 0) rec.periodYear.toString() else {
+                if (useEth) EthiopianCalendar.fromEpochMillis(rec.transactionDateMillis).year.toString()
+                else EthiopianCalendar.gregorianFromEpochMillis(rec.transactionDateMillis).year.toString()
+            }
+            val dateText = EthiopianCalendar.formatDateForSystem(
+                epochMillis = rec.transactionDateMillis,
+                useEthiopian = useEth,
+                ethYear = if (rec.calendarSystem == CalendarSystem.ETHIOPIAN && rec.periodYear > 0) rec.periodYear else null,
+                ethMonth = if (rec.calendarSystem == CalendarSystem.ETHIOPIAN && rec.periodMonth in 1..13) rec.periodMonth else null,
+                preferAmharic = true
+            )
+            val linkedTag = if (rec.isLinkedToTransaction) {
+                "[Linked to Tx #${rec.linkedTransactionId}]"
+            } else ""
+            val notesDisplay = listOf(rec.notes.trim(), linkedTag)
+                .filter { it.isNotEmpty() }
+                .joinToString(" ")
+                .ifBlank { "-" }
+
+            rows += listOf(
+                CellVal.Text(if (rec.id > 0L) "AR-${rec.id}" else "AR-${idx + 1}", txtS),
+                CellVal.Text(typeLabel, txtS),
+                CellVal.Text(rec.displayReasons, txtS),
+                CellVal.Text(rec.counterpartyName.ifBlank { "-" }, txtS),
+                CellVal.Text(monthLabel, txtS),
+                CellVal.Text(yearVal, dtS),
+                CellVal.Text(dateText, dtS),
+                CellVal.Number(rec.amount, curS),
+                CellVal.Text(rec.displayBankOrWallet, txtS),
+                CellVal.Text(notesDisplay, txtS)
+            )
+        }
+
+        val lastDataRow = rows.size
+        val unlinkedIncome = sorted.filter { !it.isLinkedToTransaction && it.recordType == TransactionType.INCOME }.sumOf { it.amount }
+        val unlinkedExpense = sorted.filter { !it.isLinkedToTransaction && it.recordType == TransactionType.EXPENSE }.sumOf { it.amount }
+        val linkedCount = sorted.count { it.isLinkedToTransaction }
+        val allSum = sorted.sumOf { it.amount }
+
+        val incSummaryRow = lastDataRow + 1
+        rows += listOf(
+            CellVal.Text("ADDITIONAL INCOME (Unlinked)", STYLE_TOTAL_LABEL),
+            CellVal.Text("Income", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            if (lastDataRow >= 2) CellVal.Formula(
+                """SUMIFS(H2:H$lastDataRow,B2:B$lastDataRow,"Income",J2:J$lastDataRow,"<>*[Linked to Tx #*")""",
+                unlinkedIncome,
+                STYLE_TOTAL_CURRENCY
+            ) else CellVal.Number(0.0, STYLE_TOTAL_CURRENCY),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("Included in Total Income", STYLE_TOTAL_LABEL)
+        )
+        val expSummaryRow = lastDataRow + 2
+        rows += listOf(
+            CellVal.Text("ADDITIONAL EXPENSES (Unlinked)", STYLE_TOTAL_LABEL),
+            CellVal.Text("Expense", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            if (lastDataRow >= 2) CellVal.Formula(
+                """SUMIFS(H2:H$lastDataRow,B2:B$lastDataRow,"Expense",J2:J$lastDataRow,"<>*[Linked to Tx #*")""",
+                unlinkedExpense,
+                STYLE_TOTAL_CURRENCY
+            ) else CellVal.Number(0.0, STYLE_TOTAL_CURRENCY),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("Included in Total Expenses", STYLE_TOTAL_LABEL)
+        )
+        rows += listOf(
+            CellVal.Text("NET ADDITIONAL IMPACT", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Formula("H$incSummaryRow-H$expSummaryRow", unlinkedIncome - unlinkedExpense, STYLE_TOTAL_CURRENCY),
+            CellVal.Text("", STYLE_TOTAL_LABEL),
+            CellVal.Text("$linkedCount linked record(s) excluded from totals", STYLE_TOTAL_LABEL)
+        )
+        rows += listOf(
+            CellVal.Text("SHEET TOTAL (${sorted.size} records)", STYLE_DEFAULT),
+            CellVal.Text("", STYLE_DEFAULT),
+            CellVal.Text("", STYLE_DEFAULT),
+            CellVal.Text("", STYLE_DEFAULT),
+            CellVal.Text("", STYLE_DEFAULT),
+            CellVal.Text("", STYLE_DEFAULT),
+            CellVal.Text("", STYLE_DEFAULT),
+            if (lastDataRow >= 2) CellVal.Formula("SUM(H2:H$lastDataRow)", allSum, STYLE_CURRENCY) else CellVal.Number(0.0, STYLE_CURRENCY),
+            CellVal.Text("", STYLE_DEFAULT),
+            CellVal.Text("Audit total (includes linked records)", STYLE_DEFAULT)
+        )
+
+        return SheetSpec(
+            name = "Additional Records",
+            rows = rows,
+            freezeHeaderRow = true,
+            autoFilterColCount = 10
+        )
+    }
+
+    private fun formatAdditionalRecordMonth(rec: AdditionalRecordEntity, preferEthDisplay: Boolean): String {
+        val gregMonths = listOf(
+            "January", "February", "March", "April", "May", "June",
+            "July", "August", "September", "October", "November", "December"
+        )
+        return when {
+            rec.calendarSystem == CalendarSystem.ETHIOPIAN && rec.periodMonth in 1..13 -> {
+                if (preferEthDisplay) EthiopianCalendar.monthLabelBilingual(rec.periodMonth)
+                else EthiopianCalendar.monthNameEnglish(rec.periodMonth)
+            }
+            rec.calendarSystem == CalendarSystem.GREGORIAN && rec.periodMonth in 1..12 -> {
+                gregMonths[rec.periodMonth - 1]
+            }
+            preferEthDisplay -> {
+                val em = EthiopianCalendar.fromEpochMillis(rec.transactionDateMillis).month
+                EthiopianCalendar.monthLabelBilingual(em)
+            }
+            else -> {
+                val gm = EthiopianCalendar.gregorianFromEpochMillis(rec.transactionDateMillis).month
+                gregMonths[(gm - 1).coerceIn(0, 11)]
+            }
+        }
     }
 
     private fun formatDateWithTime(tx: TransactionEntity, useEth: Boolean): String {

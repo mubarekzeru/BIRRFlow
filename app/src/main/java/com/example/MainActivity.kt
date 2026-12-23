@@ -176,6 +176,7 @@ private fun BirrFlowRoot(
     val reasonHistory by viewModel.reasonHistory.collectAsStateWithLifecycle()
     val tenants by viewModel.tenants.collectAsStateWithLifecycle()
     val rentalPayments by viewModel.rentalPayments.collectAsStateWithLifecycle()
+    val additionalRecords by viewModel.additionalRecords.collectAsStateWithLifecycle()
     val reports by viewModel.reports.collectAsStateWithLifecycle()
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
@@ -543,10 +544,16 @@ private fun BirrFlowRoot(
                         ReportsAndExportScreen(
                             reports = reports,
                             accounts = accounts,
+                            additionalRecords = additionalRecords,
+                            transactions = transactions,
+                            incomeCategories = incomeCategories,
+                            expenseCategories = expenseCategories,
                             preferences = preferences,
                             excelPreview = excelPreview,
                             importPreview = importPreview,
                             isBusy = isBusy,
+                            onSaveAdditionalRecord = viewModel::saveAdditionalRecord,
+                            onDeleteAdditionalRecord = viewModel::deleteAdditionalRecord,
                             onPreviewReport = { scope, period, cal, startMs, endMs, acctId, typeFilter ->
                                 viewModel.buildExcelPreview(
                                     reportType = scope,

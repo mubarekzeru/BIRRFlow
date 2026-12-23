@@ -1,8 +1,13 @@
 package com.example.excel
 
+import com.example.calendar.EthiopianCalendar
 import com.example.data.db.AccountEntity
+import com.example.data.db.AdditionalRecordEntity
 import com.example.data.db.CalendarSystem
+import com.example.data.db.DefaultFinanceCatalog
+import com.example.data.db.RentalPaymentEntity
 import com.example.data.db.ReportType
+import com.example.data.db.TenantEntity
 import com.example.data.db.TransactionEntity
 import com.example.data.db.TransactionSource
 import com.example.data.db.TransactionStatus
@@ -42,6 +47,16 @@ data class AccountReportBreakdown(
     val transactionCount: Int
 )
 
+data class RentalPreviewRow(
+    val tenantName: String,
+    val unitLabel: String,
+    val periodLabel: String,
+    val expectedAmount: Double,
+    val paidAmount: Double,
+    val status: String,
+    val paymentDateText: String
+)
+
 data class ExcelPreviewRow(
     val transaction: TransactionEntity,
     val direction: StatementDirectionInfo,
@@ -76,7 +91,16 @@ data class ExcelReportSnapshot(
     val expenseCount: Int,
     val transferLegCount: Int,
     val latestCbeBalance: Double?,
-    val directionByTxId: Map<Long, StatementDirectionInfo>
+    val directionByTxId: Map<Long, StatementDirectionInfo>,
+    val additionalRecords: List<AdditionalRecordEntity> = emptyList(),
+    val ledgerTotalIncome: Double = totalIncome,
+    val ledgerTotalExpenses: Double = totalExpenses,
+    val additionalIncomeTotal: Double = 0.0,
+    val additionalExpenseTotal: Double = 0.0,
+    val linkedAdditionalCount: Int = 0,
+    val rentalPreviewRows: List<RentalPreviewRow> = emptyList(),
+    val selectedCategoryLabels: List<String> = emptyList(),
+    val includeAdditionalRecordsSheet: Boolean = false
 )
 
 object ExcelReportBuilder {
@@ -93,7 +117,11 @@ object ExcelReportBuilder {
         bankFilterAccountId: Long? = null,
         typeFilter: ExportTypeFilter = ExportTypeFilter.ALL,
         latestCbeBalance: Double? = null,
-        customTitle: String? = null
+        customTitle: String? = null,
+        additionalRecords: List<AdditionalRecordEntity> = emptyList(),
+        tenants: List<TenantEntity> = emptyList(),
+        rentalPayments: List<RentalPaymentEntity> = emptyList(),
+        includeAdditionalRecordsSheet: Boolean = false
     ): ExcelReportSnapshot {
         val range = AnalyticsEngine.resolveRange(
             period = period,
@@ -119,7 +147,11 @@ object ExcelReportBuilder {
             bankFilterAccountId = bankFilterAccountId,
             typeFilter = typeFilter,
             latestCbeBalance = latestCbeBalance,
-            customTitle = customTitle
+            customTitle = customTitle,
+            additionalRecords = additionalRecords,
+            tenants = tenants,
+            rentalPayments = rentalPayments,
+            includeAdditionalRecordsSheet = includeAdditionalRecordsSheet
         )
     }
 
@@ -135,7 +167,11 @@ object ExcelReportBuilder {
         bankFilterAccountId: Long? = null,
         typeFilter: ExportTypeFilter = ExportTypeFilter.ALL,
         latestCbeBalance: Double? = null,
-        customTitle: String? = null
+        customTitle: String? = null,
+        additionalRecords: List<AdditionalRecordEntity> = emptyList(),
+        tenants: List<TenantEntity> = emptyList(),
+        rentalPayments: List<RentalPaymentEntity> = emptyList(),
+        includeAdditionalRecordsSheet: Boolean = false
     ): ExcelReportSnapshot {
         val validAll = allTransactions.filter { it.status != TransactionStatus.FAILED }
         val txByIdAll = validAll.associateBy { it.id }
@@ -170,12 +206,50 @@ object ExcelReportBuilder {
             ExportTypeFilter.TRANSFERS -> bankScoped.filter { it.isInternalTransfer }
         }
 
-        // Consolidated totals NEVER double-count internal own-account transfers
+        // Scope additional records identically by period, bank/wallet filter, and type filter.
+        // Deduplicate persisted records by positive id.
+        val scopedAdditionalRecords = additionalRecords
+            .let { raw ->
+                val seen = mutableSetOf<Long>()
+                raw.filter { rec ->
+                    if (rec.id > 0L) seen.add(rec.id) else true
+                }
+            }
+            .filter { it.transactionDateMillis in startMillis..endMillis }
+            .filter { rec ->
+                if (bankFilterAccountId == null) true
+                else rec.accountId == bankFilterAccountId
+            }
+            .filter { rec ->
+                when (typeFilter) {
+                    ExportTypeFilter.ALL -> true
+                    ExportTypeFilter.INCOME -> rec.recordType == TransactionType.INCOME
+                    ExportTypeFilter.EXPENSES -> rec.recordType == TransactionType.EXPENSE
+                    ExportTypeFilter.TRANSFERS -> false
+                }
+            }
+            .sortedByDescending { it.transactionDateMillis }
+
+        // Anti-double-count rule:
+        // Ledger totals come from external (non-internal-transfer) transactions.
+        // Additional record totals include ONLY unlinked records (!isLinkedToTransaction).
         val externalInScope = filteredTransactions.filter { !it.isInternalTransfer }
         val incomes = externalInScope.filter { it.type == TransactionType.INCOME }
         val expenses = externalInScope.filter { it.type == TransactionType.EXPENSE }
-        val totalIncome = incomes.sumOf { it.amount }
-        val totalExpenses = expenses.sumOf { it.amount }
+        val ledgerIncome = incomes.sumOf { it.amount }
+        val ledgerExpenses = expenses.sumOf { it.amount }
+
+        val unlinkedAdditional = scopedAdditionalRecords.filter { !it.isLinkedToTransaction }
+        val additionalIncomeTotal = unlinkedAdditional
+            .filter { it.recordType == TransactionType.INCOME }
+            .sumOf { it.amount }
+        val additionalExpenseTotal = unlinkedAdditional
+            .filter { it.recordType == TransactionType.EXPENSE }
+            .sumOf { it.amount }
+        val linkedAdditionalCount = scopedAdditionalRecords.count { it.isLinkedToTransaction }
+
+        val totalIncome = ledgerIncome + additionalIncomeTotal
+        val totalExpenses = ledgerExpenses + additionalExpenseTotal
         val netCashFlow = totalIncome - totalExpenses
 
         // Internal transfer records preserve paired partner institution/account info from dateScoped
@@ -194,6 +268,48 @@ object ExcelReportBuilder {
 
         val scopedAccounts = if (selectedAccount != null) listOf(selectedAccount) else accounts
         val accountBreakdowns = buildAccountBreakdowns(scopedAccounts, filteredTransactions, bankFilterAccountId == null)
+
+        val useEth = calendarSystem == CalendarSystem.ETHIOPIAN
+        val tenantById = tenants.associateBy { it.id }
+        val rentalPreviewRows = rentalPayments
+            .filter { p ->
+                val payMs = p.paymentDateMillis
+                if (payMs != null) payMs in startMillis..endMillis else true
+            }
+            .map { p ->
+                val t = tenantById[p.tenantId]
+                val pLabel = if (useEth) {
+                    "${EthiopianCalendar.monthNameAmharic(p.ethiopianMonth)} ${p.ethiopianYear}"
+                } else {
+                    val g = EthiopianCalendar.ethiopicToGregorian(p.ethiopianYear, p.ethiopianMonth, 1)
+                    "${g.year}-${String.format(Locale.US, "%02d", g.month)} (${EthiopianCalendar.monthNameEnglish(p.ethiopianMonth)})"
+                }
+                RentalPreviewRow(
+                    tenantName = t?.name ?: "Tenant #${p.tenantId}",
+                    unitLabel = t?.unitLabel.orEmpty(),
+                    periodLabel = pLabel,
+                    expectedAmount = p.expectedAmount,
+                    paidAmount = p.paidAmount,
+                    status = p.status,
+                    paymentDateText = p.paymentDateText.ifBlank { "-" }
+                )
+            }
+
+        val selectedCategoryLabels = buildSet {
+            externalInScope.forEach { tx ->
+                val cat = if (tx.type == TransactionType.EXPENSE) {
+                    DefaultFinanceCatalog.normalizeExpenseCategoryName(tx.categoryNameSnapshot)
+                } else {
+                    tx.categoryNameSnapshot.trim()
+                }
+                if (cat.isNotBlank()) add(cat)
+            }
+            scopedAdditionalRecords.forEach { rec ->
+                val reasons = rec.reasonsList
+                if (reasons.isNotEmpty()) addAll(reasons)
+                else if (rec.primaryCategory.isNotBlank()) add(rec.primaryCategory.trim())
+            }
+        }.sorted()
 
         val resolvedCbeBalance = latestCbeBalance ?: validAll
             .filter {
@@ -232,7 +348,16 @@ object ExcelReportBuilder {
             expenseCount = expenses.size,
             transferLegCount = filteredTransactions.count { it.isInternalTransfer },
             latestCbeBalance = resolvedCbeBalance,
-            directionByTxId = directionByTxId
+            directionByTxId = directionByTxId,
+            additionalRecords = scopedAdditionalRecords,
+            ledgerTotalIncome = ledgerIncome,
+            ledgerTotalExpenses = ledgerExpenses,
+            additionalIncomeTotal = additionalIncomeTotal,
+            additionalExpenseTotal = additionalExpenseTotal,
+            linkedAdditionalCount = linkedAdditionalCount,
+            rentalPreviewRows = rentalPreviewRows,
+            selectedCategoryLabels = selectedCategoryLabels,
+            includeAdditionalRecordsSheet = includeAdditionalRecordsSheet
         )
     }
 
