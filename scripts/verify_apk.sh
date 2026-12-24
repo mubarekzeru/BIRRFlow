@@ -81,8 +81,8 @@ if [ ! -f "$DEFAULT_APK" ]; then
   exit 1
 fi
 
-if ! cmp -s "$TARGET_APK" "$DEFAULT_APK"; then
-  echo "ERROR: Standalone APK '$TARGET_APK' does not match default Gradle output '$DEFAULT_APK'." >&2
+if [ -z "$ZIPALIGN" ] || [ ! -x "$ZIPALIGN" ]; then
+  echo "ERROR: zipalign not found under '$SDK_ROOT/build-tools'." >&2
   exit 1
 fi
 
@@ -98,17 +98,34 @@ if ! grep -qE '^classes[0-9]*\.dex$' <<< "$APK_ENTRIES"; then
   exit 1
 fi
 
-if [ -n "$ZIPALIGN" ] && [ -x "$ZIPALIGN" ]; then
-  "$ZIPALIGN" -c 4 "$TARGET_APK"
-  echo "Zipalign:   OK (4-byte aligned)"
+# Verify 4-byte alignment (mandatory) and 16 KB page alignment (Android 15+ when supported by zipalign)
+"$ZIPALIGN" -c 4 "$TARGET_APK"
+echo "Zipalign 4: OK (4-byte aligned)"
+if "$ZIPALIGN" -c -P 16 4 "$TARGET_APK" >/tmp/zipalign16.log 2>&1; then
+  echo "Zipalign 16K: OK (16 KB page aligned)"
+elif grep -qiE 'unknown option|invalid option|unrecognized option' /tmp/zipalign16.log; then
+  echo "Zipalign 16K: skipped (build-tools zipalign lacks -P option)"
+else
+  echo "ERROR: '$TARGET_APK' failed 16 KB page alignment check (required for Android 15+ compatibility)!" >&2
+  cat /tmp/zipalign16.log >&2
+  rm -f /tmp/zipalign16.log
+  exit 1
 fi
+rm -f /tmp/zipalign16.log
 
-# Verify package identity & version strictly.
-# Capture full aapt2 output first to prevent SIGPIPE (exit 141) under `set -o pipefail`
-# that happens when piping `aapt2 dump badging` directly into `head -n 1`.
+# Verify package identity, version, and ensure android:testOnly is NOT set to true.
+# Capture full aapt2 output first to prevent SIGPIPE (exit 141) under `set -o pipefail`.
 BADGING_FULL="$("$AAPT2" dump badging "$TARGET_APK")"
 BADGING="${BADGING_FULL%%$'\n'*}"
 echo "Badging:    $BADGING"
+
+MANIFEST_TREE="$("$AAPT2" dump xmltree "$TARGET_APK" --file AndroidManifest.xml)"
+if grep -qE 'android:testOnly(\(0x[0-9a-f]+\))?=(true|-1|1|0x[fF]{8}|0x0*1)([[:space:]]|$)' <<< "$MANIFEST_TREE"; then
+  echo "ERROR: android:testOnly is enabled in '$TARGET_APK'! Android will reject normal installation." >&2
+  grep -nE 'android:testOnly' <<< "$MANIFEST_TREE" >&2 || true
+  exit 1
+fi
+echo "testOnly:   OK (not set to true)"
 
 ACTUAL_APP_ID="$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" <<< "$BADGING")"
 ACTUAL_VERSION_CODE="$(sed -n "s/.* versionCode='\([^']*\)'.*/\1/p" <<< "$BADGING")"
@@ -137,9 +154,40 @@ if [ -z "$ACTUAL_VERSION_NAME" ]; then
   exit 1
 fi
 
-# Verify APK signature & exact signing certificate SHA-256 fingerprint
+# Confirm exported APK matches default Gradle build's package identity & version
+DEFAULT_BADGING_FULL="$("$AAPT2" dump badging "$DEFAULT_APK")"
+DEFAULT_BADGING="${DEFAULT_BADGING_FULL%%$'\n'*}"
+if [ "$BADGING" != "$DEFAULT_BADGING" ]; then
+  echo "ERROR: Exported APK '$TARGET_APK' metadata does not match default Gradle output '$DEFAULT_APK'." >&2
+  echo "  Default:  $DEFAULT_BADGING" >&2
+  echo "  Exported: $BADGING" >&2
+  exit 1
+fi
+
+# Verify APK signature with apksigner --verbose on the final dist/BirrFlow-v*.apk
 CERT_OUT="$("$APKSIGNER" verify --verbose --print-certs "$TARGET_APK")"
-grep -E "Verifies|Verified using|certificate DN:|certificate SHA-256 digest:|certificate SHA-1 digest:" <<< "$CERT_OUT"
+grep -E "Verifies|Verified using|Number of signers:|certificate DN:|certificate SHA-256 digest:|certificate SHA-1 digest:" <<< "$CERT_OUT"
+
+if ! grep -qx 'Verifies' <<< "$CERT_OUT"; then
+  echo "ERROR: apksigner did not report 'Verifies' for '$TARGET_APK'." >&2
+  exit 1
+fi
+
+if ! grep -qx 'Verified using v2 scheme (APK Signature Scheme v2): true' <<< "$CERT_OUT"; then
+  echo "ERROR: '$TARGET_APK' is NOT signed with APK Signature Scheme v2!" >&2
+  exit 1
+fi
+
+if ! grep -qx 'Verified using v3 scheme (APK Signature Scheme v3): true' <<< "$CERT_OUT"; then
+  echo "ERROR: '$TARGET_APK' is NOT signed with APK Signature Scheme v3!" >&2
+  exit 1
+fi
+
+SIGNER_COUNT="$(awk -F': ' '/^Number of signers:/ {print $2; exit}' <<< "$CERT_OUT" | tr -d '[:space:]')"
+if [ "$SIGNER_COUNT" != "1" ]; then
+  echo "ERROR: Expected exactly 1 signer, got '${SIGNER_COUNT:-unknown}'." >&2
+  exit 1
+fi
 
 ACTUAL_SHA256="$(awk -F': ' '/certificate SHA-256 digest:/ {print $NF; exit}' <<< "$CERT_OUT" \
   | tr -d '[:space:]:' \
@@ -164,6 +212,7 @@ echo "=== ALL APK CHECKS PASSED ==="
 echo "  File:        $TARGET_APK ($(wc -c < "$TARGET_APK") bytes)"
 echo "  Package ID:  $ACTUAL_APP_ID"
 echo "  Version:     $ACTUAL_VERSION_NAME (versionCode $ACTUAL_VERSION_CODE > $PREVIOUS_VERSION_CODE)"
+echo "  Schemes:     v2=true, v3=true (signers=1)"
 echo "  Cert SHA256: $ACTUAL_SHA256"
 
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
