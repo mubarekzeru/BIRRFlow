@@ -31,40 +31,19 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Restore persistent signing keystore (fail fast instead of regenerating)
+      - name: Restore and verify persistent signing keystore
         env:
           DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
           DEBUG_KEYSTORE_PASSWORD: ${{ secrets.DEBUG_KEYSTORE_PASSWORD }}
           DEBUG_KEY_ALIAS: ${{ secrets.DEBUG_KEY_ALIAS }}
-        run: |
-          set -euo pipefail
-          STORE_PASS="${DEBUG_KEYSTORE_PASSWORD:-android}"
-          KEY_ALIAS="${DEBUG_KEY_ALIAS:-androiddebugkey}"
-
-          if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
-            printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > debug.keystore
-            echo "Restored persistent signing keystore from GitHub Secret (DEBUG_KEYSTORE_BASE64)."
-          elif [ -f debug.keystore ] && [ -s debug.keystore ]; then
-            echo "Reusing existing workspace debug.keystore."
-          elif [ -f debug.keystore.base64 ] && [ -s debug.keystore.base64 ]; then
-            base64 -d debug.keystore.base64 > debug.keystore
-            echo "Restored persistent signing keystore from debug.keystore.base64."
-            echo "::warning::For stronger security on public repos, store this keystore in GitHub Secret DEBUG_KEYSTORE_BASE64 instead of tracking debug.keystore.base64 in git."
-          else
-            echo "::error::No persistent signing keystore found! Refusing to let Gradle generate a random throwaway key that breaks in-place updates."
-            echo "Add your original keystore (base64-encoded) as repository secret DEBUG_KEYSTORE_BASE64 under Settings -> Secrets and variables -> Actions."
-            exit 1
-          fi
-
-          # Verify the restored keystore is readable and print its PUBLIC certificate fingerprint only.
-          keytool -list -v -keystore debug.keystore -storepass "$STORE_PASS" -alias "$KEY_ALIAS" \
-            | grep -E "Alias name:|Owner:|Valid from:|SHA256:"
+          EXPECTED_SHA256: ${{ secrets.EXPECTED_SIGNING_SHA256 || vars.EXPECTED_SIGNING_SHA256 || '3fdcc85d8bebe9ce4af166337f7bbe01c98a7d84f8ff545f76df0da5b3fb4029' }}
+        run: bash ./scripts/restore_keystore.sh
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
       - name: Make scripts executable
-        run: chmod +x ./gradlew ./scripts/verify_apk.sh
+        run: chmod +x ./gradlew ./scripts/restore_keystore.sh ./scripts/verify_apk.sh
 
       - name: Run automated unit and Robolectric tests
         run: ./gradlew :app:testDebugUnitTest
@@ -78,7 +57,7 @@ jobs:
           EXPECTED_APP_ID: com.aistudio.cbemoneytracker.kfxpzm
           EXPECTED_SHA256: ${{ secrets.EXPECTED_SIGNING_SHA256 || vars.EXPECTED_SIGNING_SHA256 || '3fdcc85d8bebe9ce4af166337f7bbe01c98a7d84f8ff545f76df0da5b3fb4029' }}
           PREVIOUS_VERSION_CODE: ${{ vars.PREVIOUS_VERSION_CODE || '1' }}
-        run: ./scripts/verify_apk.sh
+        run: bash ./scripts/verify_apk.sh
 
       - name: Upload standalone APK artifact (note - GitHub Actions wraps artifacts in zip)
         uses: actions/upload-artifact@v4

@@ -5,14 +5,12 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -50,7 +48,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -445,8 +442,9 @@ fun AddEditAdditionalRecordDialog(
     val selectedReasons = remember {
         mutableStateListOf<String>().apply {
             val seed = initial?.reasonsList.orEmpty()
+            val primary = initial?.primaryCategory.orEmpty()
             if (seed.isNotEmpty()) addAll(seed)
-            else if (!initial?.primaryCategory.isNullOrBlank()) add(initial!!.primaryCategory)
+            else if (primary.isNotBlank()) add(primary)
         }
     }
 
@@ -539,7 +537,6 @@ fun AddEditAdditionalRecordDialog(
                         .padding(horizontal = 20.dp, vertical = 14.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    // Transaction Type
                     Text("Transaction Type", style = MaterialTheme.typography.labelLarge)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
@@ -566,7 +563,6 @@ fun AddEditAdditionalRecordDialog(
                         )
                     }
 
-                    // Category / Reasons (single or multiple)
                     Text("Category / Reason (select one or more)", style = MaterialTheme.typography.labelLarge)
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -613,7 +609,6 @@ fun AddEditAdditionalRecordDialog(
                         }
                     }
 
-                    // Payer / Recipient
                     OutlinedTextField(
                         value = counterparty,
                         onValueChange = { counterparty = it },
@@ -622,7 +617,6 @@ fun AddEditAdditionalRecordDialog(
                         modifier = Modifier.fillMaxWidth().testTag("additional_counterparty_input")
                     )
 
-                    // Amount
                     OutlinedTextField(
                         value = amountText,
                         onValueChange = { amountText = it },
@@ -632,7 +626,6 @@ fun AddEditAdditionalRecordDialog(
                         modifier = Modifier.fillMaxWidth().testTag("additional_amount_input")
                     )
 
-                    // Calendar & Reporting Period
                     Text("Reporting Period", style = MaterialTheme.typography.labelLarge)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
@@ -698,7 +691,6 @@ fun AddEditAdditionalRecordDialog(
                         }
                     }
 
-                    // Optional Bank / Wallet
                     if (accounts.isNotEmpty()) {
                         Text("Bank / Wallet (optional)", style = MaterialTheme.typography.labelLarge)
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -726,7 +718,6 @@ fun AddEditAdditionalRecordDialog(
                         }
                     }
 
-                    // Optional link to existing transaction (prevents double-counting)
                     if (linkableTransactions.isNotEmpty()) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -768,7 +759,6 @@ fun AddEditAdditionalRecordDialog(
                         }
                     }
 
-                    // Notes
                     OutlinedTextField(
                         value = notes,
                         onValueChange = { notes = it },
@@ -890,7 +880,6 @@ fun AdditionalRecordsPreviewTable(
         modifier = Modifier.fillMaxWidth().testTag("preview_additional_records_table")
     ) {
         Column(modifier = Modifier.horizontalScroll(scrollState)) {
-            // Header
             Row(
                 modifier = Modifier
                     .background(MaterialTheme.colorScheme.primary)
@@ -908,7 +897,6 @@ fun AdditionalRecordsPreviewTable(
                     )
                 }
             }
-            // Data Rows
             records.forEachIndexed { idx, rec ->
                 val bg = if (idx % 2 == 1) MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
                 else MaterialTheme.colorScheme.surface
@@ -968,7 +956,6 @@ fun AdditionalRecordsPreviewTable(
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
             }
-            // Footer Summary
             Row(
                 modifier = Modifier
                     .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f))
