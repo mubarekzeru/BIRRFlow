@@ -7,7 +7,11 @@ on:
       - main
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: birrflow-release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -16,6 +20,25 @@ jobs:
     steps:
       - name: Checkout project
         uses: actions/checkout@v4
+
+      - name: Read app version from app/build.gradle.kts
+        id: app_version
+        run: |
+          set -euo pipefail
+          VERSION_CODE="$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' app/build.gradle.kts | head -n 1)"
+          VERSION_NAME="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' app/build.gradle.kts | head -n 1)"
+          if [ -z "$VERSION_CODE" ] || [ -z "$VERSION_NAME" ]; then
+            echo "::error::Failed to read versionCode or versionName from app/build.gradle.kts" >&2
+            exit 1
+          fi
+          {
+            echo "version_code=$VERSION_CODE"
+            echo "version_name=$VERSION_NAME"
+            echo "tag_name=v${VERSION_NAME}-b${VERSION_CODE}"
+            echo "apk_name=BirrFlow-v${VERSION_NAME}.apk"
+            echo "apk_path=dist/BirrFlow-v${VERSION_NAME}.apk"
+          } >> "$GITHUB_OUTPUT"
+          echo "Detected version: $VERSION_NAME (versionCode $VERSION_CODE)"
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -46,12 +69,31 @@ jobs:
           EXPECTED_APP_ID: com.aistudio.cbemoneytracker.kfxpzm
           EXPECTED_SHA256: ${{ secrets.EXPECTED_SIGNING_SHA256 || vars.EXPECTED_SIGNING_SHA256 || '3fdcc85d8bebe9ce4af166337f7bbe01c98a7d84f8ff545f76df0da5b3fb4029' }}
           PREVIOUS_VERSION_CODE: ${{ vars.PREVIOUS_VERSION_CODE || '1' }}
+          APK_PATH: ${{ steps.app_version.outputs.apk_path }}
         run: bash ./scripts/verify_apk.sh
 
       - name: Upload BirrFlow APK
         uses: actions/upload-artifact@v4
         with:
-          name: BirrFlow-v${{ steps.verify_apk.outputs.version_name }}-build-${{ steps.verify_apk.outputs.version_code }}
+          name: BirrFlow-v${{ steps.app_version.outputs.version_name }}-build-${{ steps.app_version.outputs.version_code }}
           path: ${{ steps.verify_apk.outputs.apk_path }}
           if-no-files-found: error
           retention-days: 14
+
+      - name: Publish direct unzipped APK to GitHub Release
+        if: success() && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.app_version.outputs.tag_name }}
+          target_commitish: ${{ github.sha }}
+          name: BirrFlow v${{ steps.app_version.outputs.version_name }} (Build ${{ steps.app_version.outputs.version_code }})
+          files: ${{ steps.verify_apk.outputs.apk_path }}
+          fail_on_unmatched_files: true
+          make_latest: 'true'
+          body: |
+            Direct Android APK download (no ZIP extraction required):
+            - File: `${{ steps.verify_apk.outputs.apk_name }}`
+            - Package ID: `${{ steps.verify_apk.outputs.app_id }}`
+            - Version: `${{ steps.app_version.outputs.version_name }}` (`versionCode ${{ steps.app_version.outputs.version_code }}`)
+            - Signing SHA-256: `${{ steps.verify_apk.outputs.cert_sha256 }}`
+            Installs seamlessly over existing BirrFlow builds signed with the same persistent certificate while preserving all Room database records.
